@@ -35,18 +35,28 @@ Core feature (this session):
 - [x] Black-screen-after-reinstall bug fixed (`loadData()` sync override) (Root Cause 5)
 - [x] Temporary debug instrumentation stripped, permanent fix documented
 - [x] Show currently-assigned provider name under "Complication N" in the preferences menu
-  *(works via the long-press path; AAPS-menu path blocked on the picker fix below, same
-  root cause — not a separate bug, see Root Cause 4)*
-- [ ] AAPS Settings-menu picker doesn't open — investigate real fix vs confirm no app-side fix
-  exists (Root Cause 4; a first fix attempt was tried, disproven, and reverted) —
-  **next up, with Opus**
-- [ ] Restrict Settings-menu complication entries to CustomWatchface + visible slots only
-- [ ] **Complications aren't integrated into the CWF's live per-tick refresh flow** — no
+- [x] **Complications aren't integrated into the CWF's live per-tick refresh flow** — no
   bounds/position/background update on CWF reload, and no path at all for live `DynProvider`-
   style changes (e.g. BG-level-driven resize/reposition) within the same CWF (see "Open bugs"
-  below) — right after the picker fix
+  below) — **next up, with Opus** (moved ahead of the menu picker fix, which is on hold —
+  see below)
+- [ ] Restrict Settings-menu complication entries to CustomWatchface + visible slots only —
+  **on hold**, same reason; also depends on resolving how non-`CustomWatchface` code may
+  obtain CWF-derived state (see the hard rule in `CWF_ComplicationSlotsRules.md`)
 - [ ] **Complication visible content (icon/text) renders far smaller than the declared CWF
   bounds box, by a large margin** — confirmed via device testing (see "Open bugs" below)
+- [ ] **Comprehensive complication styling/display parameter audit** — the visual-polish items
+  below are currently a loose list of individually-discovered problems, not a designed
+  parameter set. Before or alongside the live-refresh work, produce a full inventory: every
+  display parameter a complication slot could reasonably need (text/title font, size,
+  color, weight; icon color/size; background; which field is shown when a provider sends
+  both a label and a value; content padding/inset; anything else `ComplicationStyle`
+  exposes), map each to an existing or new `JsonKeys`/`JsonKeyValues` entry, and organize
+  the runtime side coherently (a `ComplicationStyleMap`-equivalent, alongside
+  `ComplicationProviderMap` already planned below) rather than continuing to bolt on
+  one-off keys per bug. Worth doing now since the live-refresh mechanism will need to
+  re-apply this full parameter set on every tick anyway — better to know the complete set
+  once than to revisit the refresh code each time a new parameter is added.
 
 Visual/UX polish (from screenshot comparison against an OEM watch face):
 
