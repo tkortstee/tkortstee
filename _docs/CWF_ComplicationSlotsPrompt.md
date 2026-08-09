@@ -40,10 +40,27 @@ Core feature (this session):
   style changes (e.g. BG-level-driven resize/reposition) within the same CWF (see "Open bugs"
   below) — **next up, with Opus** (moved ahead of the menu picker fix, which is on hold —
   see below)
-- [ ] Restrict Settings-menu complication entries to CustomWatchface + visible slots only —
-  **on hold**, same reason; also depends on resolving how non-`CustomWatchface` code may
-  obtain CWF-derived state (see the hard rule in `CWF_ComplicationSlotsRules.md`)
-- [ ] **Complication visible content (icon/text) renders far smaller than the declared CWF
+- [ ] Restrict Settings-menu complication entries to **visible slots** only — narrowed from its
+  original "CustomWatchface + visible slots" scope. **The CustomWatchface half is resolved** by
+  upstream's `key_selected_watchface` gating, adopted when this branch was rebased onto
+  `Nightscout/dev` (upstream commits `f8f99e50` + `555ed133`). Verified against the post-rebase
+  code, not just a diff reading:
+    - `PreferenceMenuActivity` offers the 3 watch-face entries only where
+      `SamsungWatchFaceEditor.isAvailable()` is true, and each passes
+      `key_selected_watchface`; the 5 app-wide screens pass `key_preference_id` instead.
+    - `WatchfaceConfigurationActivity.onCreate` maps `key_selected_watchface` through
+      `WatchFaceCatalog.preferenceXmlFor(...)`, so the complication entries can only be reached
+      via `watch_face_configuration_custom.xml` — the only preference xml that declares
+      `key_complication_1..3` — and only after CWF has actually been activated.
+    - This also removed a real defect: the local `watchFaceComponentFor()` it replaced was
+      documented as returning null for app-wide screens but returned `CustomWatchface` from its
+      `else` branch, so **every** Settings screen would activate CWF and finish. Upstream's
+      gating makes that unrepresentable rather than merely fixed; do not reintroduce a
+      `preferenceFile`-keyed variant.
+  The **visible-slots half remains open** and still depends on resolving how non-`CustomWatchface`
+  code may obtain CWF-derived state (see the hard rule in `CWF_ComplicationSlotsRules.md`) —
+  nothing in upstream's work knows which slots the CWF json marks visible.
+- [x] **Complication visible content (icon/text) renders far smaller than the declared CWF
   bounds box, by a large margin** — confirmed via device testing (see "Open bugs" below)
 - [ ] **Comprehensive complication styling/display parameter audit** — the visual-polish items
   below are currently a loose list of individually-discovered problems, not a designed
@@ -75,11 +92,11 @@ Core feature (this session):
 
 Visual/UX polish (from screenshot comparison against an OEM watch face):
 
-- [ ] Heart rate complication shows static label instead of live value
-- [ ] Complication bounds sizing guidance (square should contain the cutout circle, not the
+- [x] Heart rate complication shows static label instead of live value (Samsung limitation for "Unsafe" Watchfaces)
+- [x] Complication bounds sizing guidance (square should contain the cutout circle, not the
   other way around) — CWF-authoring guidance, not code
 - [ ] Sane default text style (bold/size) for complications without CWF-specified styling
-- [ ] Icon position (above/below text) — investigate whether framework- or provider-driven
+- [x] Icon position (above/below text) — investigate whether framework- or provider-driven
 - [ ] Fewer providers in our picker than in OEM native settings — likely expected, confirm
 
 Design work, not yet started:
