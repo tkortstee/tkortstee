@@ -2,12 +2,17 @@ package app.aaps.wear.watchfaces
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.os.Build
+import android.support.wearable.complications.ComplicationData as WireComplicationData
 import android.text.format.DateFormat
 import android.util.TypedValue
 import android.view.Gravity
@@ -27,6 +32,26 @@ import androidx.core.graphics.toColorInt
 import androidx.core.view.forEach
 import androidx.core.view.isVisible
 import androidx.viewbinding.ViewBinding
+import androidx.wear.watchface.CanvasComplication
+import androidx.wear.watchface.CanvasComplicationFactory
+import androidx.wear.watchface.ComplicationSlot
+import androidx.wear.watchface.ComplicationSlotsManager
+import androidx.wear.watchface.WatchState
+import androidx.wear.watchface.complications.ComplicationSlotBounds
+import androidx.wear.watchface.complications.DefaultComplicationDataSourcePolicy
+import androidx.wear.watchface.complications.data.ComplicationData
+import androidx.wear.watchface.complications.data.ComplicationType
+import androidx.wear.watchface.complications.data.toApiComplicationData
+import androidx.wear.watchface.complications.rendering.CanvasComplicationDrawable
+import androidx.wear.watchface.complications.rendering.ComplicationDrawable
+import androidx.wear.watchface.complications.rendering.ComplicationStyle
+import androidx.wear.watchface.style.CurrentUserStyleRepository
+import androidx.wear.watchface.style.UserStyleSchema
+import androidx.wear.watchface.style.UserStyleSetting
+import androidx.wear.watchface.style.UserStyleSetting.ComplicationSlotsUserStyleSetting
+import androidx.wear.watchface.style.UserStyleSetting.ComplicationSlotsUserStyleSetting.ComplicationSlotOverlay
+import androidx.wear.watchface.style.UserStyleSetting.ComplicationSlotsUserStyleSetting.ComplicationSlotsOption
+import androidx.wear.watchface.style.WatchFaceLayer
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.rx.events.EventUpdateSelectedWatchface
 import app.aaps.core.interfaces.rx.weardata.CUSTOM_VERSION
@@ -71,6 +96,499 @@ class CustomWatchface : BaseWatchFace() {
     private var resDataMap: CwfResDataMap = mutableMapOf()
     private var json = JSONObject()
     private var jsonString = ""
+    private var backgroundDrawable: Drawable? = null
+
+    // Complication styling state, kept per slot id so it survives the two independent orderings the
+    // framework can use: the CWF json can be parsed before the ComplicationDrawable exists (lazy
+    // renderer creation) or after it. Both applyComplicationStyle() call sites are cheap and
+    // idempotent, so whichever happens second completes the styling.
+    private val complicationDrawables = mutableMapOf<Int, ComplicationDrawable>()
+    private val complicationStyleJson = mutableMapOf<Int, JSONObject?>()
+
+    // Created on a background thread in createUserStyleSchema()/createComplicationSlotsManager(),
+    // read on the render thread in syncComplicationSlotStyle() - hence @Volatile.
+    @Volatile private var complicationSlotsSetting: ComplicationSlotsUserStyleSetting? = null
+    @Volatile private var userStyleRepository: CurrentUserStyleRepository? = null
+
+    // What syncComplicationSlotStyle() last pushed, so it only pushes on a real change, and the
+    // counter that keeps every pushed option's id distinct (see that method for why that matters).
+    private var pushedSlotStyleSignature: String? = null
+    private var slotStyleRevision = 0
+
+    companion object {
+
+        // Stable slot IDs: the system persists the chosen provider per (watch face component, slot
+        // id) across app updates, so these must never change once shipped. Public so the in-app
+        // complication picker (WatchfaceConfigurationActivity) can target the same slots.
+        const val COMPLICATION_SLOT_ID_1 = 101
+        const val COMPLICATION_SLOT_ID_2 = 102
+        const val COMPLICATION_SLOT_ID_3 = 103
+
+        /**
+         * Absolute floor in real pixels, so a very small slot still gets a visible ring. Deliberately
+         * **not** named after the library default: the effective default is `2dp` from
+         * `R.dimen.complicationDrawable_rangedValueRingWidth` (applied by
+         * `ComplicationDrawable.setContext`), not the `2` px field initializer. This is our own
+         * minimum, unrelated to either.
+         */
+        private const val MIN_RING_WIDTH_PX = 2
+
+        /**
+         * **Provisional placeholder, not a finished value.** Ring thickness as a fraction of the
+         * slot's declared width, eyeballed against an OEM watch face (ring ~= 1/6 of radius, and
+         * radius = width/2, hence 12). Not an upstream design guideline - no such guideline exists,
+         * see [complicationRingWidth]. To be replaced by an explicit CWF json key in the styling
+         * parameter audit, at which point this becomes only the documented fallback ratio used when
+         * the key is absent.
+         */
+        private const val PROVISIONAL_RING_WIDTH_RATIO = 12
+
+        private const val SLOT_STYLE_SETTING_ID = "cwf_slots"
+        private const val SLOT_STYLE_OPTION_ID_DEFAULT = "cwf_d"
+        private const val SLOT_STYLE_OPTION_ID_PREFIX = "cwf_"
+    }
+
+    /**
+     * Declares the one [ComplicationSlotsUserStyleSetting] that [syncComplicationSlotStyle] needs in
+     * order to move the slots at runtime.
+     *
+     * The single option carries **no** overlays, which the library documents as meaning "the net
+     * result is the initial complication configuration" - so by itself this schema changes nothing.
+     * It exists only because `CurrentUserStyleRepository.updateUserStyle` validates that the
+     * *setting* is part of the schema; the options actually applied are built later, at runtime.
+     */
+    override fun createUserStyleSchema(): UserStyleSchema {
+        val defaultOption = ComplicationSlotsOption(
+            UserStyleSetting.Option.Id(SLOT_STYLE_OPTION_ID_DEFAULT),
+            resources,
+            R.string.cwf_complication_layout_option,
+            R.string.cwf_complication_layout_option,
+            null,
+            emptyList()
+        )
+        val setting = ComplicationSlotsUserStyleSetting(
+            UserStyleSetting.Id(SLOT_STYLE_SETTING_ID),
+            resources,
+            R.string.cwf_complication_layout,
+            R.string.cwf_complication_layout_description,
+            null,
+            listOf(defaultOption),
+            // The library requires this setting to affect the complications layer.
+            listOf(WatchFaceLayer.COMPLICATIONS)
+        )
+        complicationSlotsSetting = setting
+        return UserStyleSchema(listOf(setting))
+    }
+
+    /**
+     * Brings each slot's **declared** bounds and enabled state into line with what is actually being
+     * drawn, which is what fixes complication *taps* after a CWF change.
+     *
+     * [complicationRender] only fixes what the user sees: tap hit-testing goes through
+     * `ComplicationSlotsManager.getComplicationSlotAt` -> `RoundRectComplicationTapFilter` ->
+     * `ComplicationSlot.computeBounds`, which reads the slot's own cached bounds and never the ones
+     * a render call was given. Left alone, the two diverge the moment a CWF moves a complication -
+     * confirmed on device: with two CWFs differing only by complication1/complication2 being
+     * swapped, each slot rendered in its new place but tapping it fired the *other* slot's provider,
+     * silently and wrongly.
+     *
+     * `ComplicationSlot.complicationSlotBounds` and `.enabled` have `internal` setters, so the only
+     * supported way to write them is a user-style change: the library's own
+     * `ComplicationSlotsManager.listenForStyleChanges` reacts to a new [ComplicationSlotsOption] by
+     * calling `applyComplicationSlotsStyleCategoryOption`, which writes both. That also keeps
+     * accessibility bounds and what an editor sees correct, which a render-side-only fix cannot.
+     *
+     * Two non-obvious constraints, both verified against the androidx sources:
+     * - **Every push needs a fresh option id.** `UserStyleSetting.Option.equals` compares *only*
+     *   the id, and `listenForStyleChanges` ignores an option it considers equal to the previous
+     *   one. Reusing an id means new bounds are accepted and then silently never applied.
+     * - `updateUserStyle` is `@RestrictTo(LIBRARY_GROUP)`, hence the suppression below. It is
+     *   lint-only - the call is ordinary type-checked Kotlin, so a future incompatible change breaks
+     *   the build rather than failing silently at runtime. `validateUserStyle` requires only that
+     *   the setting belongs to the schema and that the option's class matches it; it deliberately
+     *   does *not* require the option to be one the schema enumerated, which is what makes
+     *   runtime-computed bounds legal here.
+     *
+     * Called once per frame from [onDraw], but only pushes when the geometry actually changed, so in
+     * practice this runs on a CWF (re)load or when a DynProvider offset moves a slot - not per frame.
+     */
+    @Suppress("RestrictedApi")
+    private fun syncComplicationSlotStyle() {
+        val setting = complicationSlotsSetting ?: return
+        val repository = userStyleRepository ?: return
+        val width = getWidth().toFloat()
+        val height = getHeight().toFloat()
+        if (width <= 0f || height <= 0f) return
+
+        val overlays = mutableListOf<ComplicationSlotOverlay>()
+        val signature = StringBuilder()
+        for (config in complicationSlotConfigs) {
+            val view = complicationPlaceholder(config.slotId)?.takeIf { it.isVisible && it.width > 0 && it.height > 0 }
+            // ComplicationSlotBounds are fractional (unit-square, canvas-relative), same conversion
+            // as complicationSlotBoundsFromJson but starting from the laid-out placeholder so any
+            // DynProvider offset is already included. Empty for a hidden slot: nothing to hit-test.
+            val bounds = view
+                ?.let { RectF(it.left / width, it.top / height, it.right / width, it.bottom / height) }
+                ?: RectF()
+            val visible = view != null
+            // Builder rather than the constructor: the overlay's 4-argument secondary constructor is
+            // deprecated, and named arguments resolve to it rather than to the primary one.
+            overlays += ComplicationSlotOverlay.Builder(config.slotId)
+                .setEnabled(visible)
+                .setComplicationSlotBounds(ComplicationSlotBounds(bounds))
+                .build()
+            signature.append(config.slotId).append(visible).append(bounds).append('|')
+        }
+
+        if (signature.toString() == pushedSlotStyleSignature) return
+        pushedSlotStyleSignature = signature.toString()
+
+        val option = ComplicationSlotsOption(
+            UserStyleSetting.Option.Id("$SLOT_STYLE_OPTION_ID_PREFIX${++slotStyleRevision}"),
+            resources,
+            R.string.cwf_complication_layout_option,
+            R.string.cwf_complication_layout_option,
+            null,
+            overlays
+        )
+        repository.updateUserStyle(
+            repository.userStyle.value.toMutableUserStyle().apply { set(setting, option) }.toUserStyle()
+        )
+    }
+
+    /**
+     * Renderer for CustomWatchface's complication slots. Exists to force the **synchronous** branch
+     * of `ComplicationDrawable.setComplicationData`.
+     *
+     * With `loadDrawablesAsync = true` (what the framework passes) the library does not put the new
+     * data into the renderer it is currently drawing with. It builds a *second* `ComplicationRenderer`
+     * and installs it only once the async drawable load completes - its own comment says this
+     * "causes it to render as blank until the async load has completed". On the engine-start /
+     * complication-cache-restore path that completion does not arrive here, so the live renderer keeps
+     * its empty data and paints nothing at all, while `ComplicationDrawable.complicationData` already
+     * reports the real type. That combination is exactly the observed symptom: a complication that
+     * responds to taps (tap handling reads the slot, not the renderer) and reports correct data at
+     * every layer, yet stays invisible until the provider is re-picked.
+     *
+     * Loading synchronously puts the data into the live renderer immediately. The cost is decoding
+     * two or three small complication icons on the calling thread instead of off it.
+     */
+    private class CwfCanvasComplication(
+        drawable: ComplicationDrawable,
+        watchState: WatchState,
+        invalidateCallback: CanvasComplication.InvalidateCallback
+    ) : CanvasComplicationDrawable(drawable, watchState, invalidateCallback) {
+
+        /**
+         * Ignores [loadDrawablesAsynchronous] and always loads synchronously. This is the fix for
+         * complications rendering as empty until the provider was re-picked - do not "simplify" it
+         * by passing the parameter through, that reintroduces the bug. See the class doc for the
+         * full mechanism.
+         *
+         * Also strips a redundant small image first - see [withoutRedundantSmallImage].
+         */
+        override fun loadData(complicationData: ComplicationData, loadDrawablesAsynchronous: Boolean) {
+            super.loadData(withoutRedundantSmallImage(complicationData), false)
+        }
+
+        /**
+         * Works around an androidx layout bug that drops **both** images when a ranged-value-family
+         * complication carries a monochromatic image *and* a small image on a non-wide slot.
+         *
+         * `RangedValueLayoutHelper.getIconBounds` returns empty whenever a small image exists (the
+         * small image is meant to win), but its `getSmallImageBounds` then resolves the small image's
+         * position by delegating to `ShortTextLayoutHelper.getIconBounds`, which returns empty for
+         * that very same reason. Both rects end up empty and nothing is drawn - confirmed against the
+         * 1.2.1 sources and on device, where a provider sending both images rendered ring + value but
+         * no icon, while the identical payload under SHORT_TEXT (which never enters that delegation)
+         * did show one. Details in `_docs/Complication_Libraries.md`.
+         *
+         * Dropping the small image makes `hasSmallImage()` false, so the monochromatic image renders
+         * normally. Only touched when there is a monochromatic image to fall back on, and only for
+         * the types routed through `RangedValueLayoutHelper` - SHORT_TEXT and friends render small
+         * images correctly and are passed through untouched.
+         *
+         * The wire round-trip is used rather than `RangedValueComplicationData.Builder` because the
+         * builder exposes no setters for `dataSource`, `persistencePolicy`, `displayPolicy` or
+         * `extras`, so rebuilding through it would silently discard them; copying the wire object
+         * preserves every field and changes exactly one. Both conversions are `@RestrictTo`
+         * (lint-only, not private), hence the suppression.
+         */
+        @Suppress("RestrictedApi")
+        private fun withoutRedundantSmallImage(complicationData: ComplicationData): ComplicationData {
+            val wire = complicationData.asWireComplicationData()
+            // Wire type constants rather than the ComplicationType enum: GOAL_PROGRESS and
+            // WEIGHTED_ELEMENTS are @RequiresApi(TIRAMISU) on the enum, while these are plain ints.
+            val routedThroughRangedValueLayout =
+                wire.type == WireComplicationData.TYPE_RANGED_VALUE ||
+                    wire.type == WireComplicationData.TYPE_GOAL_PROGRESS ||
+                    wire.type == WireComplicationData.TYPE_WEIGHTED_ELEMENTS
+            if (!routedThroughRangedValueLayout || !wire.hasSmallImage() || !wire.hasIcon()) return complicationData
+            return WireComplicationData.Builder(wire)
+                .setSmallImage(null)
+                .setBurnInProtectionSmallImage(null)
+                .build()
+                .toApiComplicationData()
+        }
+    }
+
+    private class ComplicationSlotConfig(val slotId: Int, @IdRes val viewId: Int, val viewKey: String, val defaultBounds: RectF)
+
+    // defaultBounds match the original hardcoded placeholder positions (100..150 x 100..150 etc.
+    // in the 400x400 templeResolution space) - used only on a truly first-ever launch, before any
+    // CWF (including the default one) has been persisted yet, so slots never start zero-sized.
+    private val complicationSlotConfigs = listOf(
+        ComplicationSlotConfig(COMPLICATION_SLOT_ID_1, R.id.complication1, ViewKeys.COMPLICATION1.key, RectF(100f / 400f, 100f / 400f, 150f / 400f, 150f / 400f)),
+        ComplicationSlotConfig(COMPLICATION_SLOT_ID_2, R.id.complication2, ViewKeys.COMPLICATION2.key, RectF(100f / 400f, 200f / 400f, 150f / 400f, 250f / 400f)),
+        ComplicationSlotConfig(COMPLICATION_SLOT_ID_3, R.id.complication3, ViewKeys.COMPLICATION3.key, RectF(100f / 400f, 300f / 400f, 150f / 400f, 350f / 400f))
+    )
+    // Order is a real preference order, not cosmetic: during data source selection the system walks
+    // this list in order and picks the first entry a provider also supports (ComplicationSlot.kt's
+    // supportedTypes doc, confirmed against source - see _docs/Complication_Libraries.md's
+    // "Supported-type negotiation" section). Data-bearing types are listed first so a provider
+    // capable of sending a live value (e.g. heart rate as RANGED_VALUE) is asked for that instead of
+    // defaulting to a static SHORT_TEXT label - which is what a Samsung Health heart-rate provider
+    // was confirmed (via device logcat) to send when SHORT_TEXT was first in this list.
+    // GOAL_PROGRESS/WEIGHTED_ELEMENTS are @RequiresApi(TIRAMISU) on the ComplicationType enum
+    // constants themselves - gated rather than included unconditionally despite that annotation
+    // being lint-only (referencing the constant can't itself crash on an older device), because
+    // whether a pre-Tiramisu Wear OS system service understands that wire type at all is a
+    // separate, unverified question this project has no way to test on such a device.
+    //
+    // RANGED_VALUE deliberately outranks GOAL_PROGRESS despite the latter's more promising name.
+    // ComplicationRenderer.drawGoalProgress() renders GOAL_PROGRESS on a completely separate path
+    // from every other type, with visuals we cannot style: progress is scaled against
+    // targetValue * 1.1 (so it always reads ~9% low), the progress mark is a dot rather than a
+    // filled arc, and a 36-degree arc at the end of the circle is painted with a hardcoded
+    // Color.RED that no ComplicationStyle property can override. RANGED_VALUE uses the ordinary
+    // arc renderer and the same content layout, so it is the better target for a
+    // progress-toward-a-goal complication. Confirmed on device against a provider offering both.
+    private val complicationSupportedTypes =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(
+                ComplicationType.RANGED_VALUE,
+                ComplicationType.GOAL_PROGRESS,
+                ComplicationType.WEIGHTED_ELEMENTS,
+                ComplicationType.SHORT_TEXT,
+                ComplicationType.LONG_TEXT,
+                ComplicationType.MONOCHROMATIC_IMAGE,
+                ComplicationType.SMALL_IMAGE,
+                ComplicationType.PHOTO_IMAGE
+            )
+        } else {
+            listOf(
+                ComplicationType.RANGED_VALUE,
+                ComplicationType.SHORT_TEXT,
+                ComplicationType.LONG_TEXT,
+                ComplicationType.MONOCHROMATIC_IMAGE,
+                ComplicationType.SMALL_IMAGE,
+                ComplicationType.PHOTO_IMAGE
+            )
+        }
+
+    // This method is foundational engine setup and must never throw - confirmed via a real crash
+    // (UninitializedPropertyAccessException on complicationDataRepository, logged internally by
+    // WatchFaceService's own background-thread handler) that it can run before BaseWatchFace's
+    // Dagger injection has completed. It is also the first thing the framework calls on a headless
+    // instance, which never gets an onCreate at all, so ensureInjected() runs first: that both
+    // makes complicationDataRepository usable here and lets the editor's own headless instance
+    // build slots from the real CWF json instead of falling back to default bounds.
+    // daggerInjectionComplete is still checked rather than catching UninitializedPropertyAccessException,
+    // since a broad catch here would also mask unrelated lateinit bugs in this call chain as
+    // "not injected yet"; if injection genuinely could not happen, fall back to each slot's default
+    // bounds (same as a fresh install) - a valid manager with the right slot ids beats a crashed one.
+    override fun createComplicationSlotsManager(currentUserStyleRepository: CurrentUserStyleRepository): ComplicationSlotsManager {
+        ensureInjected()
+        // Kept so syncComplicationSlotStyle() can push slot geometry changes back through it.
+        userStyleRepository = currentUserStyleRepository
+        val storedJson = if (daggerInjectionComplete) {
+            runBlocking {
+                complicationDataRepository.getCustomWatchface() ?: complicationDataRepository.getCustomWatchface(true)
+            }?.json?.let { JSONObject(it) }
+        } else {
+            null
+        }
+        val slots = complicationSlotConfigs.map { config ->
+            buildComplicationSlot(config, storedJson?.optJSONObject(config.viewKey))
+        }
+        return ComplicationSlotsManager(slots, currentUserStyleRepository)
+    }
+
+    private fun buildComplicationSlot(config: ComplicationSlotConfig, viewJson: JSONObject?): ComplicationSlot {
+        val canvasComplicationFactory = CanvasComplicationFactory { watchState, invalidateCallback ->
+            // Keep the ComplicationDrawable so styling never depends on being able to reach it
+            // through complicationSlotsManager - see applyComplicationStyle. The library creates
+            // renderers lazily, so this can run either before or after the CWF json is parsed;
+            // applying here covers "drawable created last", and customizeComplicationView covers
+            // "json parsed last".
+            val drawable = ComplicationDrawable(this)
+            complicationDrawables[config.slotId] = drawable
+            applyComplicationStyle(config.slotId)
+            CwfCanvasComplication(drawable, watchState, invalidateCallback)
+        }
+        return ComplicationSlot.createRoundRectComplicationSlotBuilder(
+            id = config.slotId,
+            canvasComplicationFactory = canvasComplicationFactory,
+            supportedTypes = complicationSupportedTypes,
+            defaultDataSourcePolicy = DefaultComplicationDataSourcePolicy(),
+            bounds = complicationSlotBoundsFromJson(viewJson, config.defaultBounds)
+        ).build()
+    }
+
+    // ComplicationSlotBounds are fractional unit-square (canvas-relative), while the CWF json's
+    // WIDTH/HEIGHT/TOPMARGIN/LEFTMARGIN are expressed in the fixed 400x400 templeResolution space
+    // used by every other view. Dividing by templeResolution converts directly to the fraction -
+    // the zoomFactor used elsewhere to reach real display pixels cancels out (fraction is
+    // resolution-independent), so no screen-size lookup is needed here. Falls back to a per-slot
+    // default when there's no CWF json at all yet (truly first-ever launch).
+    private fun complicationSlotBoundsFromJson(viewJson: JSONObject?, default: RectF): ComplicationSlotBounds {
+        if (viewJson == null) return ComplicationSlotBounds(default)
+        val left = viewJson.optInt(JsonKeys.LEFTMARGIN.key) / templeResolution.toFloat()
+        val top = viewJson.optInt(JsonKeys.TOPMARGIN.key) / templeResolution.toFloat()
+        val width = viewJson.optInt(JsonKeys.WIDTH.key) / templeResolution.toFloat()
+        val height = viewJson.optInt(JsonKeys.HEIGHT.key) / templeResolution.toFloat()
+        return ComplicationSlotBounds(RectF(left, top, left + width, top + height))
+    }
+
+    /**
+     * Bounds/visibility/rotation for [slot] as of *this* frame, so a complication behaves like every
+     * other CWF-driven view instead of being frozen at whatever the json said when the engine was
+     * created. See [complicationRender] for why rendering can do this while the slot's own bounds
+     * cannot be changed.
+     *
+     * There is nothing to recompute here: [customizeComplicationView] -> `customizeViewCommon`
+     * already re-derives the placeholder [FrameLayout]'s size, margins, rotation and visibility from
+     * the current json plus [DynProvider] on every refresh, and [BaseWatchFace.onDraw] re-measures
+     * and re-lays-out `mainLayout` on every frame before complications are drawn. So reading the
+     * laid-out placeholder is what makes a complication inherit *every* dynamic behaviour the other
+     * views have - including ones added later - rather than reimplementing a subset of them.
+     *
+     * Falls back to [ComplicationRender.Declared] whenever there is no usable layout to read (the
+     * editor's headless instance never inflates one), which is exactly the pre-hook behaviour.
+     */
+    override fun complicationRender(slot: ComplicationSlot): ComplicationRender {
+        val view = complicationPlaceholder(slot.id) ?: return ComplicationRender.Declared
+        if (view.width == 0 || view.height == 0) return ComplicationRender.Declared
+        if (!view.isVisible) return ComplicationRender.Skip
+        // simpleUi replaces the whole layout (BaseWatchFace.drawMainLayout skips it), so painting
+        // complications over it would leave them floating on a screen nothing else is drawn on.
+        if (simpleUi.isEnabled(currentWatchMode)) return ComplicationRender.Skip
+        return ComplicationRender.At(Rect(view.left, view.top, view.right, view.bottom), view.rotation)
+    }
+
+    private fun complicationPlaceholder(slotId: Int): FrameLayout? {
+        if (!::binding.isInitialized) return null
+        return when (slotId) {
+            COMPLICATION_SLOT_ID_1 -> binding.complication1
+            COMPLICATION_SLOT_ID_2 -> binding.complication2
+            COMPLICATION_SLOT_ID_3 -> binding.complication3
+            else                   -> null
+        }
+    }
+
+    // Position/size/visibility/rotation are no longer applied here - customizeViewCommon writes them
+    // onto the placeholder view and complicationRender() reads them back per frame. What is left is
+    // the styling that ComplicationDrawable does accept at any time.
+    private fun customizeComplicationView(view: FrameLayout, viewMap: ViewMap) {
+        viewMap.customizeViewCommon(view, this)
+        val config = complicationSlotConfigs.firstOrNull { it.viewId == view.id } ?: return
+        // Record the style even if the drawable doesn't exist yet, then apply what we can. This
+        // pass runs from setWatchfaceStyle() <- setColorDark(), which BaseWatchFace.onCreate()
+        // triggers BEFORE the engine ever calls createWatchFace() - so previously the slot lookup
+        // returned null on a cold start, applyComplicationStyle never ran, and the drawable kept
+        // the library's OPAQUE BLACK default background until something forced a later CWF reload.
+        complicationStyleJson[config.slotId] = viewMap.viewJson
+        applyComplicationStyle(config.slotId)
+    }
+
+    // Applies our own defaults unconditionally, then lets the CWF json's COLOR/FONTCOLOR/
+    // FONTTITLECOLOR keys override them when present.
+    //
+    // NOTE: an earlier version of this comment said ComplicationStyle defaults to an OPAQUE BLACK
+    // background (ComplicationStyle.BACKGROUND_COLOR_DEFAULT = Color.BLACK) and that a slot without
+    // CWF styling would therefore render as a solid black square. That is the *field initializer*,
+    // and it does not apply to us: ComplicationDrawable.setContext() overwrites nearly every style
+    // field from resources via setStyleToDefaultValues(), and the resource default is
+    // R.color.complicationDrawable_backgroundColor = #00000000, i.e. already transparent. Since we
+    // build the drawable as ComplicationDrawable(this) - with a context - the resource defaults are
+    // what actually apply. Setting a transparent background here is therefore redundant rather than
+    // load-bearing; it is kept because it makes the intent explicit and costs nothing.
+    // The black-square symptom investigated earlier in this feature's development was real, but its
+    // root cause is NOT this default and remains unidentified - do not "restore" the black-background
+    // reasoning without new evidence. See _docs/Complication_Libraries.md, ComplicationStyle section.
+    /**
+     * Ring thickness for `RANGED_VALUE`/`GOAL_PROGRESS`, derived from the slot's own declared size so
+     * it stays proportional to the complication rather than being the library's fixed hairline.
+     *
+     * **Units.** [JsonKeys.WIDTH] is in the CWF's 400x400 space, so it is multiplied by [zoomFactor]
+     * to reach physical pixels - the same conversion `customizeViewCommon` applies to every other
+     * view. `ComplicationStyle.rangedValueRingWidth` is `@Px`, i.e. physical pixels, so the computed
+     * value is already in the correct unit. [MIN_RING_WIDTH_PX] is in that same unit and is
+     * deliberately **not** scaled by [zoomFactor]: it is an absolute lower bound, not a design value.
+     *
+     * **Why not just use the library's own default?** The library's effective default is `2dp`
+     * (`R.dimen.complicationDrawable_rangedValueRingWidth`, applied by
+     * `ComplicationDrawable.setContext`), and it must never be multiplied by [zoomFactor]: `dp` is
+     * already a complete device-specific conversion belonging to Android's physical-size
+     * resolution-independence system, while [zoomFactor] belongs to this watch face's own system -
+     * proportion of the declared 400x400 space. Combining them would double-apply two unrelated
+     * scaling schemes. Using `2dp` *unscaled* was also rejected: it is a fixed physical thickness
+     * regardless of how large the CWF declared the slot, so it would be the one CWF dimension that
+     * does not scale with its slot, breaking the reproducible-across-devices design the format is
+     * built on. This library offers no size-relative default at all - `ComplicationRenderer` uses the
+     * value directly as a stroke width - so a proportional value computed here is the only option
+     * consistent with every other CWF-declared dimension. Do not reintroduce `2dp` as a "fix".
+     *
+     * **Where the ratio comes from.** A visual comparison, during this feature's development, against
+     * a Samsung Watch Face Format watch face whose ring measured roughly 1/6 of the complication
+     * radius; radius is width/2, hence width/12. That face does not use this renderer, so it is a
+     * design target rather than a like-for-like measurement, and no upstream guideline exists. See
+     * [PROVISIONAL_RING_WIDTH_RATIO] - it is a placeholder awaiting a CWF json key.
+     *
+     * Rounds rather than truncates, matching `ComplicationSlot.computeBounds`, which adds 0.5 before
+     * `toInt()` for exactly this reason.
+     */
+    private fun complicationRingWidth(viewJson: JSONObject?): Int {
+        val declaredWidth = viewJson?.optInt(JsonKeys.WIDTH.key) ?: 0
+        if (declaredWidth <= 0) return MIN_RING_WIDTH_PX
+        return (0.5 + declaredWidth * zoomFactor / PROVISIONAL_RING_WIDTH_RATIO).toInt().coerceAtLeast(MIN_RING_WIDTH_PX)
+    }
+
+    private fun applyComplicationStyle(slotId: Int) {
+        val drawable = complicationDrawables[slotId] ?: return
+        val viewJson = complicationStyleJson[slotId]
+        val textColor = getColor(viewJson?.optString(JsonKeys.FONTCOLOR.key) ?: "", Color.WHITE)
+        val titleColor = getColor(viewJson?.optString(JsonKeys.FONTTITLECOLOR.key) ?: "", Color.LTGRAY)
+        val textTypeface = FontMap.font(viewJson?.optString(JsonKeys.FONT.key) ?: FontMap.DEFAULT.key)
+        val titleTypeface = FontMap.font(viewJson?.optString(JsonKeys.FONTTITLE.key) ?: FontMap.DEFAULT.key)
+        val backgroundColor = if (viewJson?.has(JsonKeys.COLOR.key) == true) getColor(viewJson.optString(JsonKeys.COLOR.key)) else Color.TRANSPARENT
+        for (style in listOf(drawable.activeStyle, drawable.ambientStyle)) {
+            // Two more library defaults that would otherwise show through, same class of problem as
+            // the opaque black background above:
+            // - borderStyle defaults to BORDER_STYLE_SOLID with a 1px white borderColor, drawing a
+            //   border no CWF ever asked for.
+            // - borderRadius defaults to Int.MAX_VALUE, which ComplicationRenderer clamps to half the
+            //   shorter edge and then insets the *content* area by ceil((sqrt(2)-1) * radius) on every
+            //   side (ComplicationRenderer.getBorderRadius + LayoutUtils.getInnerBounds). That throws
+            //   away ~41% of the declared box before any text or icon is placed, which is why
+            //   complication content rendered far smaller than its CWF bounds. 0 means the box the CWF
+            //   declared is the box the content gets.
+            style.borderStyle = ComplicationStyle.BORDER_STYLE_NONE
+            style.borderRadius = 0
+            // Same story again: rangedValueRingWidth defaults to 2px (ComplicationStyle's
+            // RING_WIDTH_DEFAULT), which on a real complication is a hairline - on a 115px slot that
+            // is about 1/29 of the radius, against roughly 1/6 on OEM watch faces. Scale it to the
+            // slot instead of leaving an absolute default: a ring 1/12 of the declared width is
+            // 1/6 of the radius.
+            style.rangedValueRingWidth = complicationRingWidth(viewJson)
+            style.backgroundColor = backgroundColor
+            style.textColor = textColor
+            style.titleColor = titleColor
+            style.iconColor = textColor
+            style.setTextTypeface(textTypeface)
+            style.setTitleTypeface(titleTypeface)
+        }
+    }
 
     private fun bgColor(dataSet: Int): Int = when (singleBg[dataSet].sgvLevel) {
         1L   -> highColor
@@ -113,6 +631,36 @@ class CustomWatchface : BaseWatchFace() {
 
     // Always update at 1 second intervals for smooth analog clock hand movement
     override fun getInteractiveModeUpdateRate(): Long = 1000L
+
+    // Defers mainLayout's own draw (chart, cover_chart, ..., cover_plate, hands - unchanged
+    // internal order) until after complications have rendered, so complications land behind
+    // cover_chart and the analog hands instead of on top of them. background is intentionally not
+    // part of mainLayout at all (see resolveBackgroundDrawable()/onDraw()), so it paints first.
+    override fun deferMainLayoutDraw(): Boolean = true
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        // Nothing of the CWF is drawn in simpleUi mode - mainLayout is skipped by drawMainLayout()
+        // and complications by complicationRender(). background used to be inside mainLayout and so
+        // was covered by that too; since it was pulled out to be drawn manually here (for z-order,
+        // so it paints before complications) it needs the same check, or the CWF background image
+        // paints over the simple UI.
+        if (simpleUi.isEnabled(currentWatchMode)) return
+        backgroundDrawable?.let {
+            val size = (templeResolution * zoomFactor).toInt()
+            it.setBounds(0, 0, size, size)
+            it.draw(canvas)
+        }
+        // super.onDraw() has just measured and laid out mainLayout, so the placeholders hold this
+        // frame's geometry - the point at which the slots' own bounds can be brought into line with
+        // it. Not in complicationRender(): that runs per slot, while one pushed option covers all
+        // three at once.
+        syncComplicationSlotStyle()
+    }
+
+    override fun onDrawOverlay(canvas: Canvas) {
+        drawMainLayout(canvas)
+    }
 
     override fun onTimeChanged(oldTime: app.aaps.wear.watchfaces.utils.WatchFaceTime, newTime: app.aaps.wear.watchfaces.utils.WatchFaceTime) {
         super.onTimeChanged(oldTime, newTime)
@@ -276,6 +824,7 @@ class CustomWatchface : BaseWatchFace() {
                             is TextView                                 -> viewMap.customizeTextView(view, this)
                             is ImageView                                -> viewMap.customizeImageView(view, this)
                             is lecho.lib.hellocharts.view.LineChartView -> viewMap.customizeGraphView(view, this)
+                            is FrameLayout                              -> customizeComplicationView(view, viewMap)
                             else                                        -> viewMap.customizeViewCommon(view, this)
                         }
                         if (viewMap.external == 1 && view.isVisible)
@@ -338,33 +887,36 @@ class CustomWatchface : BaseWatchFace() {
             val params = view.layoutParams as FrameLayout.LayoutParams
             ViewMap.fromId(view.id)?.let {
                 if (it.external == 0 || externalViews) {
-                    if (view is TextView) {
-                        json.put(
-                            it.key,
-                            JSONObject()
-                                .put(JsonKeys.WIDTH.key, (params.width / zoomFactor).toInt())
-                                .put(JsonKeys.HEIGHT.key, (params.height / zoomFactor).toInt())
-                                .put(JsonKeys.TOPMARGIN.key, (params.topMargin / zoomFactor).toInt())
-                                .put(JsonKeys.LEFTMARGIN.key, (params.leftMargin / zoomFactor).toInt())
-                                .put(JsonKeys.ROTATION.key, view.rotation.toInt())
-                                .put(JsonKeys.VISIBILITY.key, getVisibility(view.visibility))
-                                .put(JsonKeys.TEXTSIZE.key, view.textSize.toInt())
-                                .put(JsonKeys.GRAVITY.key, GravityMap.key(view.gravity))
-                                .put(JsonKeys.FONT.key, FontMap.key())
-                                .put(JsonKeys.FONTSTYLE.key, StyleMap.key(view.typeface.style))
-                                .put(JsonKeys.FONTCOLOR.key, String.format("#%06X", 0xFFFFFF and view.currentTextColor))
-                        )
-                    }
-                    if (view is ImageView || view is lecho.lib.hellocharts.view.LineChartView) {
-                        json.put(
-                            it.key,
-                            JSONObject()
-                                .put(JsonKeys.WIDTH.key, (params.width / zoomFactor).toInt())
-                                .put(JsonKeys.HEIGHT.key, (params.height / zoomFactor).toInt())
-                                .put(JsonKeys.TOPMARGIN.key, (params.topMargin / zoomFactor).toInt())
-                                .put(JsonKeys.LEFTMARGIN.key, (params.leftMargin / zoomFactor).toInt())
-                                .put(JsonKeys.VISIBILITY.key, getVisibility(view.visibility))
-                        )
+                    when (view) {
+                        is TextView                                 ->
+                            json.put(
+                                it.key,
+                                JSONObject()
+                                    .put(JsonKeys.WIDTH.key, (params.width / zoomFactor).toInt())
+                                    .put(JsonKeys.HEIGHT.key, (params.height / zoomFactor).toInt())
+                                    .put(JsonKeys.TOPMARGIN.key, (params.topMargin / zoomFactor).toInt())
+                                    .put(JsonKeys.LEFTMARGIN.key, (params.leftMargin / zoomFactor).toInt())
+                                    .put(JsonKeys.ROTATION.key, view.rotation.toInt())
+                                    .put(JsonKeys.VISIBILITY.key, getVisibility(view.visibility))
+                                    .put(JsonKeys.TEXTSIZE.key, view.textSize.toInt())
+                                    .put(JsonKeys.GRAVITY.key, GravityMap.key(view.gravity))
+                                    .put(JsonKeys.FONT.key, FontMap.key())
+                                    .put(JsonKeys.FONTSTYLE.key, StyleMap.key(view.typeface.style))
+                                    .put(JsonKeys.FONTCOLOR.key, String.format("#%06X", 0xFFFFFF and view.currentTextColor))
+                            )
+
+                        // Complication slots (FrameLayout) get position/size/visibility here like any other
+                        // view. The chosen provider is a per-user preference, not stored in the CWF zip.
+                        is ImageView, is FrameLayout, is lecho.lib.hellocharts.view.LineChartView ->
+                            json.put(
+                                it.key,
+                                JSONObject()
+                                    .put(JsonKeys.WIDTH.key, (params.width / zoomFactor).toInt())
+                                    .put(JsonKeys.HEIGHT.key, (params.height / zoomFactor).toInt())
+                                    .put(JsonKeys.TOPMARGIN.key, (params.topMargin / zoomFactor).toInt())
+                                    .put(JsonKeys.LEFTMARGIN.key, (params.leftMargin / zoomFactor).toInt())
+                                    .put(JsonKeys.VISIBILITY.key, getVisibility(view.visibility))
+                            )
                     }
                 }
             }
@@ -450,15 +1002,31 @@ class CustomWatchface : BaseWatchFace() {
         }
 
     private fun manageSpecificViews() {
-        //Background should fill all the watchface and must be visible
-        val params = FrameLayout.LayoutParams((templeResolution * zoomFactor).toInt(), (templeResolution * zoomFactor).toInt())
-        params.topMargin = 0
-        params.leftMargin = 0
-        binding.background.layoutParams = params
-        binding.background.visibility = View.VISIBLE
+        resolveBackgroundDrawable()
         updateSecondVisibility()
         setSecond() // Update second visibility for time view
         binding.timePeriod.visibility = (binding.timePeriod.isVisible && DateFormat.is24HourFormat(this).not()).toVisibility()
+    }
+
+    // background is drawn manually on the Canvas (see onDraw()), not through a View, so it can be
+    // painted before complications without disturbing mainLayout's own internal draw order (which
+    // must stay unchanged: chart, cover_chart, ..., cover_plate, hands, in their existing z-order).
+    // Resolved here - same setWatchfaceStyle() pass as everything else - so its BG-level-dependent
+    // image (customHigh/customLow, and any DYNDATA step image) never lags a tick behind the rest
+    // of the dial; onDraw() just paints whatever this last resolved to, every frame.
+    private fun resolveBackgroundDrawable() {
+        val size = (templeResolution * zoomFactor).toInt()
+        ViewMap.BACKGROUND.width = size
+        ViewMap.BACKGROUND.height = size
+        val viewJson = ViewMap.BACKGROUND.viewJson
+        ViewMap.BACKGROUND.dynData = DynProvider.getDyn(
+            this,
+            viewJson?.optString(JsonKeys.DYNPREF.key) ?: "",
+            viewJson?.optString(JsonKeys.DYNDATA.key) ?: "",
+            size, size,
+            ViewMap.BACKGROUND.key
+        )
+        backgroundDrawable = ViewMap.BACKGROUND.drawable(this)
     }
 
     private enum class ViewMap(
@@ -474,12 +1042,18 @@ class CustomWatchface : BaseWatchFace() {
 
         BACKGROUND(
             key = ViewKeys.BACKGROUND.key,
-            id = R.id.background,
+            id = View.NO_ID, // no real View anymore - drawn manually, see CustomWatchface.onDraw()
             defaultDrawable = R.drawable.background,
             customDrawable = ResFileMap.BACKGROUND,
             customHigh = ResFileMap.BACKGROUND_HIGH,
             customLow = ResFileMap.BACKGROUND_LOW
         ),
+        // Plain FrameLayout placeholders that carry position/size/visibility for the real
+        // ComplicationSlots (see complicationSlotConfigs / customizeComplicationView). They draw
+        // nothing themselves - the framework renders the actual complication onto the Canvas.
+        COMPLICATION1(ViewKeys.COMPLICATION1.key, R.id.complication1),
+        COMPLICATION2(ViewKeys.COMPLICATION2.key, R.id.complication2),
+        COMPLICATION3(ViewKeys.COMPLICATION3.key, R.id.complication3),
         CHART(ViewKeys.CHART.key, R.id.chart),
         COVER_CHART(
             key = ViewKeys.COVER_CHART.key,
@@ -616,11 +1190,11 @@ class CustomWatchface : BaseWatchFace() {
         var lowCustom: Drawable? = null
         var textDrawable: Drawable? = null
         fun drawable(cwf: CustomWatchface): Drawable? = dynData?.getDrawable(cwf) ?: when (cwf.singleBg[0].sgvLevel) {
-                1L   -> highCustom ?: rangeCustom
-                0L   -> rangeCustom
-                -1L  -> lowCustom ?: rangeCustom
-                else -> rangeCustom
-            }
+            1L   -> highCustom ?: rangeCustom
+            0L   -> rangeCustom
+            -1L  -> lowCustom ?: rangeCustom
+            else -> rangeCustom
+        }
         var twinView: ViewMap? = null
             get() = field ?: viewJson?.let { viewJson -> ViewMap.fromKey(viewJson.optString(JsonKeys.TWINVIEW.key)).also { twinView = it } }
 
@@ -946,46 +1520,46 @@ class CustomWatchface : BaseWatchFace() {
             get() = dynTextValue[0]?.let { dynTextValue.size - 1 } ?: dynTextValue.size
 
         fun dataValue(cwf: CustomWatchface): Double? = when (valueMap) {
-                ValueMap.NONE             -> 0.0
-                ValueMap.SGV              -> if (cwf.singleBg[0].sgvString != "---") cwf.singleBg[0].sgv else null
-                ValueMap.SGV_LEVEL        -> if (cwf.singleBg[0].sgvString != "---") cwf.singleBg[0].sgvLevel.toDouble() else null
-                ValueMap.DIRECTION        -> TrendArrowMap.value(cwf.singleBg[0])
-                ValueMap.DELTA            -> cwf.singleBg[0].deltaMgdl
-                ValueMap.AVG_DELTA        -> cwf.singleBg[0].avgDeltaMgdl
-                ValueMap.TEMP_TARGET      -> cwf.status[0].tempTargetLevel.toDouble()
-                ValueMap.RESERVOIR        -> cwf.status[0].reservoir
-                ValueMap.RESERVOIR_LEVEL  -> cwf.status[0].reservoirLevel.toDouble()
-                ValueMap.RIG_BATTERY      -> cwf.status[0].rigBattery.replace("%", "").toDoubleOrNull()
-                ValueMap.UPLOADER_BATTERY -> cwf.status[0].battery.replace("%", "").toDoubleOrNull()
-                ValueMap.LOOP             -> if (cwf.status[0].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[0].openApsStatus) / 1000 / 60).toDouble() else null
-                ValueMap.TIMESTAMP        -> if (cwf.singleBg[0].timeStamp != 0L) floor(cwf.timeSince() / (1000 * 60)) else null
-                ValueMap.DAY              -> LocalDateTime.now().dayOfMonth.toDouble()
-                ValueMap.DAY_NAME         -> LocalDateTime.now().dayOfWeek.value.toDouble()
-                ValueMap.MONTH            -> LocalDateTime.now().monthValue.toDouble()
-                ValueMap.WEEK_NUMBER      -> LocalDateTime.now().get(WeekFields.ISO.weekOfWeekBasedYear()).toDouble()
-                ValueMap.SGV_EXT1         -> if (cwf.singleBg[1].sgvString != "---") cwf.singleBg[1].sgv else null
-                ValueMap.SGV_LEVEL_EXT1   -> if (cwf.singleBg[1].sgvString != "---") cwf.singleBg[1].sgvLevel.toDouble() else null
-                ValueMap.DIRECTION_EXT1   -> TrendArrowMap.value(cwf.singleBg[1])
-                ValueMap.DELTA_EXT1       -> cwf.singleBg[1].deltaMgdl
-                ValueMap.AVG_DELTA_EXT1   -> cwf.singleBg[1].avgDeltaMgdl
-                ValueMap.TEMP_TARGET_EXT1 -> cwf.status[1].tempTargetLevel.toDouble()
-                ValueMap.RESERVOIR_EXT1   -> cwf.status[1].reservoir
-                ValueMap.RESERVOIR_LEVEL_EXT1 -> cwf.status[1].reservoirLevel.toDouble()
-                ValueMap.RIG_BATTERY_EXT1 -> cwf.status[1].rigBattery.replace("%", "").toDoubleOrNull()
-                ValueMap.LOOP_EXT1        -> if (cwf.status[1].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[1].openApsStatus) / 1000 / 60).toDouble() else null
-                ValueMap.TIMESTAMP_EXT1   -> if (cwf.singleBg[1].timeStamp != 0L) floor(cwf.timeSince(1) / (1000 * 60)) else null
-                ValueMap.SGV_EXT2         -> if (cwf.singleBg[2].sgvString != "---") cwf.singleBg[2].sgv else null
-                ValueMap.SGV_LEVEL_EXT2   -> if (cwf.singleBg[2].sgvString != "---") cwf.singleBg[2].sgvLevel.toDouble() else null
-                ValueMap.DIRECTION_EXT2   -> TrendArrowMap.value(cwf.singleBg[2])
-                ValueMap.DELTA_EXT2       -> cwf.singleBg[2].deltaMgdl
-                ValueMap.AVG_DELTA_EXT2   -> cwf.singleBg[2].avgDeltaMgdl
-                ValueMap.TEMP_TARGET_EXT2 -> cwf.status[2].tempTargetLevel.toDouble()
-                ValueMap.RESERVOIR_EXT2   -> cwf.status[2].reservoir
-                ValueMap.RESERVOIR_LEVEL_EXT2 -> cwf.status[2].reservoirLevel.toDouble()
-                ValueMap.RIG_BATTERY_EXT2 -> cwf.status[2].rigBattery.replace("%", "").toDoubleOrNull()
-                ValueMap.LOOP_EXT2        -> if (cwf.status[2].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[2].openApsStatus) / 1000 / 60).toDouble() else null
-                ValueMap.TIMESTAMP_EXT2   -> if (cwf.singleBg[2].timeStamp != 0L) floor(cwf.timeSince(2) / (1000 * 60)) else null
-            }
+            ValueMap.NONE             -> 0.0
+            ValueMap.SGV              -> if (cwf.singleBg[0].sgvString != "---") cwf.singleBg[0].sgv else null
+            ValueMap.SGV_LEVEL        -> if (cwf.singleBg[0].sgvString != "---") cwf.singleBg[0].sgvLevel.toDouble() else null
+            ValueMap.DIRECTION        -> TrendArrowMap.value(cwf.singleBg[0])
+            ValueMap.DELTA            -> cwf.singleBg[0].deltaMgdl
+            ValueMap.AVG_DELTA        -> cwf.singleBg[0].avgDeltaMgdl
+            ValueMap.TEMP_TARGET      -> cwf.status[0].tempTargetLevel.toDouble()
+            ValueMap.RESERVOIR        -> cwf.status[0].reservoir
+            ValueMap.RESERVOIR_LEVEL  -> cwf.status[0].reservoirLevel.toDouble()
+            ValueMap.RIG_BATTERY      -> cwf.status[0].rigBattery.replace("%", "").toDoubleOrNull()
+            ValueMap.UPLOADER_BATTERY -> cwf.status[0].battery.replace("%", "").toDoubleOrNull()
+            ValueMap.LOOP             -> if (cwf.status[0].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[0].openApsStatus) / 1000 / 60).toDouble() else null
+            ValueMap.TIMESTAMP        -> if (cwf.singleBg[0].timeStamp != 0L) floor(cwf.timeSince() / (1000 * 60)) else null
+            ValueMap.DAY              -> LocalDateTime.now().dayOfMonth.toDouble()
+            ValueMap.DAY_NAME         -> LocalDateTime.now().dayOfWeek.value.toDouble()
+            ValueMap.MONTH            -> LocalDateTime.now().monthValue.toDouble()
+            ValueMap.WEEK_NUMBER      -> LocalDateTime.now().get(WeekFields.ISO.weekOfWeekBasedYear()).toDouble()
+            ValueMap.SGV_EXT1         -> if (cwf.singleBg[1].sgvString != "---") cwf.singleBg[1].sgv else null
+            ValueMap.SGV_LEVEL_EXT1   -> if (cwf.singleBg[1].sgvString != "---") cwf.singleBg[1].sgvLevel.toDouble() else null
+            ValueMap.DIRECTION_EXT1   -> TrendArrowMap.value(cwf.singleBg[1])
+            ValueMap.DELTA_EXT1       -> cwf.singleBg[1].deltaMgdl
+            ValueMap.AVG_DELTA_EXT1   -> cwf.singleBg[1].avgDeltaMgdl
+            ValueMap.TEMP_TARGET_EXT1 -> cwf.status[1].tempTargetLevel.toDouble()
+            ValueMap.RESERVOIR_EXT1   -> cwf.status[1].reservoir
+            ValueMap.RESERVOIR_LEVEL_EXT1 -> cwf.status[1].reservoirLevel.toDouble()
+            ValueMap.RIG_BATTERY_EXT1 -> cwf.status[1].rigBattery.replace("%", "").toDoubleOrNull()
+            ValueMap.LOOP_EXT1        -> if (cwf.status[1].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[1].openApsStatus) / 1000 / 60).toDouble() else null
+            ValueMap.TIMESTAMP_EXT1   -> if (cwf.singleBg[1].timeStamp != 0L) floor(cwf.timeSince(1) / (1000 * 60)) else null
+            ValueMap.SGV_EXT2         -> if (cwf.singleBg[2].sgvString != "---") cwf.singleBg[2].sgv else null
+            ValueMap.SGV_LEVEL_EXT2   -> if (cwf.singleBg[2].sgvString != "---") cwf.singleBg[2].sgvLevel.toDouble() else null
+            ValueMap.DIRECTION_EXT2   -> TrendArrowMap.value(cwf.singleBg[2])
+            ValueMap.DELTA_EXT2       -> cwf.singleBg[2].deltaMgdl
+            ValueMap.AVG_DELTA_EXT2   -> cwf.singleBg[2].avgDeltaMgdl
+            ValueMap.TEMP_TARGET_EXT2 -> cwf.status[2].tempTargetLevel.toDouble()
+            ValueMap.RESERVOIR_EXT2   -> cwf.status[2].reservoir
+            ValueMap.RESERVOIR_LEVEL_EXT2 -> cwf.status[2].reservoirLevel.toDouble()
+            ValueMap.RIG_BATTERY_EXT2 -> cwf.status[2].rigBattery.replace("%", "").toDoubleOrNull()
+            ValueMap.LOOP_EXT2        -> if (cwf.status[2].openApsStatus != -1L) ((System.currentTimeMillis() - cwf.status[2].openApsStatus) / 1000 / 60).toDouble() else null
+            ValueMap.TIMESTAMP_EXT2   -> if (cwf.singleBg[2].timeStamp != 0L) floor(cwf.timeSince(2) / (1000 * 60)) else null
+        }
 
         fun getTopOffset(cwf: CustomWatchface): Int = dataRange?.let { dataRange ->
             topRange?.let { topRange ->
@@ -1174,5 +1748,3 @@ class CustomWatchface : BaseWatchFace() {
         s != PrefMap.fromKey(prefMap)?.let { if (it.typeBool) sp.getBoolean(it.prefKey, it.defaultValue as Boolean).toString() else sp.getString(it.prefKey, it.defaultValue as String) }
     }
 }
-
-
