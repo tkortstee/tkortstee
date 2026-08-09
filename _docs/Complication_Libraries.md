@@ -14,6 +14,7 @@ face (CWF), or its JSON format. Design decisions and CWF JSON key mappings belon
 | `androidx.wear.watchface:watchface-complications` | **1.3.0** | `watchface-complications-1.3.0-sources.jar` |
 | `androidx.wear.watchface:watchface-complications-data` | **1.3.0** | `watchface-complications-data-1.3.0-sources.jar` |
 | `androidx.wear.watchface:watchface-complications-rendering` | **1.2.1** | `watchface-complications-rendering-1.2.1-sources.jar` |
+| `androidx.wear.watchface:watchface-complications-data-source` | **1.3.0** | `watchface-complications-data-source-1.3.0-sources.jar` |
 | `androidx.wear.watchface:watchface-style` | **1.2.1** | `watchface-style-1.2.1-sources.jar` |
 
 All sources jars are already in the Gradle cache; extract with:
@@ -139,6 +140,329 @@ public fun render(canvas: Canvas, zonedDateTime: ZonedDateTime, renderParameters
   `complicationSlot.computeBounds(screenBounds, includeMargins).contains(x, y)`.
 - `BackgroundComplicationTapFilter` — 221–229. Always returns `false` (background complications are
   not tappable).
+
+---
+
+### Supported-type negotiation — order matters, but on only one side
+
+Answers a question neither this doc nor the client-side `watchface` sources alone settle: does the
+*order* of `supportedTypes` passed to the slot builder affect which `ComplicationType` gets used
+when a provider offers several? Checked directly against both sides of the negotiation, current
+versions, not inferred from the legacy `android.support.wearable.complications` API generation.
+
+**Watch face side — order is meaningful, first match wins.** `ComplicationSlot.kt:369-373`
+(constructor KDoc for `supportedTypes`):
+
+> *"The list of `ComplicationType`s accepted by this complication slot, must be non-empty. During
+> complication data source selection, **each item in this list is compared in turn** with entries
+> from a data source's supported types. **The first matching entry from `supportedTypes` is
+> chosen.** If there are no matches then that data source is not eligible to be selected in this
+> slot."*
+
+**Data source side — order is explicitly meaningless.**
+`ComplicationDataSourceService.kt:206-208` (watchface-complications-data-source 1.3.0, describing
+the provider's own manifest-declared type list):
+
+> *"The order in which types are listed has no significance. In the case where a watch face
+> supports multiple types in a single complication slot, **the watch face will determine which
+> types it prefers.**"*
+
+**Conclusion:** the two statements describe the same negotiation from each side and agree — our
+`supportedTypes` list is read as a **preference order** (most preferred first) and the system
+picks the first entry of ours that the chosen provider also supports; the provider's own declared
+order carries no weight. This is the *current* androidx Kotlin API's documented behaviour, not a
+holdover from the legacy manifest-metadata generation — the two are independently consistent.
+
+---
+
+## `ComplicationDataSourceService` (watchface-complications-data-source 1.3.0, `androidx/wear/watchface/complications/datasource/ComplicationDataSourceService.kt`)
+
+The base class for writing a complication **data source** (provider) — the other side of the
+negotiation from everything else in this file, which is all watch-face-side. Documented here
+because understanding what a provider receives and must return is necessary to reason about why a
+given slot shows what it shows. Not used by this project as a provider implementation; read only to
+understand the protocol.
+
+### Manifest-declared type vocabulary
+
+KDoc table, lines 195–204 — the tag names a provider's manifest lists in
+`android.support.wearable.complications.SUPPORTED_TYPES` map onto the same `ComplicationType`
+values used on the watch-face side, but with **different string tags**, not matching the Kotlin
+enum names 1:1:
+
+| Androidx class | Tag name |
+|---|---|
+| `GoalProgressComplicationData` | `GOAL_PROGRESS` |
+| `LongTextComplicationData` | `LONG_TEXT` |
+| `MonochromaticImageComplicationData` | `ICON` |
+| `PhotoImageComplicationData` | `LARGE_IMAGE` |
+| `RangedValueComplicationData` | `RANGED_TEXT` |
+| `ShortTextComplicationData` | `SHORT_TEXT` |
+| `SmallImageComplicationData` | `SMALL_IMAGE` |
+| `WeightedElementsComplicationData` | `WEIGHTED_ELEMENTS` |
+
+Note `MONOCHROMATIC_IMAGE`/`ICON` and `PHOTO_IMAGE`/`LARGE_IMAGE` — the same enum-vs-wire-name
+mismatch already recorded for `ComplicationType` in "Other reusable facts" below, now confirmed to
+extend to the manifest tag vocabulary too.
+
+### `ComplicationRequest` — the system asks for exactly one type
+
+`ComplicationRequest` (75–137), `@RequiresApi(TIRAMISU)` on its full constructor (76) with a
+lower-API 3-arg overload (83–91, defaulting `isForSafeWatchFace`): `complicationInstanceId: Int`
+(*"a unique value for the tuple [Watch face ComponentName, complication slot ID]"*, 61–62 —
+independent confirmation of the binding key already recorded under `EditorSession`/engine
+lifecycle), `complicationType: ComplicationType` — **singular**, not a list —
+`immediateResponseRequired: Boolean`, `isForSafeWatchFace`.
+
+`onComplicationRequest(request, listener)` (374–377, `@MainThread abstract`) is the method a
+provider implements. Its KDoc (352-364) states the normal deadline is ~20s before the system
+unbinds, tightened to <100ms when `immediateResponseRequired` is true (which itself requires a
+manifest meta-data key **and** the privileged permission
+`com.google.android.wearable.permission.USE_IMMEDIATE_COMPLICATION_UPDATE`). `getPreviewData(type)`
+(388-397, abstract) is the editor-preview counterpart — explicitly static per type, not live data
+(*"rather than returning the real time it should return a fixed date and time"*).
+
+**This confirms the negotiation is a closed decision, not a live conversation:** the system picks
+one `ComplicationType` (per the order-of-preference rule above) and hands the provider exactly that
+type in `request.complicationType`; the provider cannot offer a different type back. So a provider
+capable of `RANGED_VALUE` but asked for `SHORT_TEXT` (because `SHORT_TEXT` was first in our list)
+has no path to send the ranged-value form for that request. Confirms our earlier working
+inference — this section makes it a checked fact.
+
+### "Safe watch face" trust gating — a provider may serve *different content* for an identical (provider, type) pair
+
+This is the mechanism behind "two watch faces bind the same provider, negotiate the same
+`ComplicationType`, and get different content." It is easy to miss because it is invisible in the
+negotiated type — the type is identical; only the payload differs.
+
+**`TargetWatchFaceSafety`** (`ComplicationDataSourceService.kt:148-178`), the values of
+`ComplicationRequest.isForSafeWatchFace`:
+
+| Constant | Value | Line |
+|---|---|---|
+| `UNKNOWN` | **0** | 156 |
+| `SAFE` | **1** | 162 |
+| `UNSAFE` | **2** | 168 |
+
+The `ComplicationRequest.isForSafeWatchFace` KDoc (66–73, 118–131) states the contract plainly:
+
+> *"Whether this request is on behalf of a 'safe' watch face as defined by the
+> `METADATA_KEY_SAFE_WATCH_FACES` meta data in the data source's manifest. **The data source may
+> choose to serve different results for a 'safe' watch face.** If the data source does not have the
+> privileged permission `com.google.wear.permission.GET_IS_FOR_SAFE_WATCH_FACE`, then this must be
+> null."*
+
+Two related manifest keys:
+
+- **`METADATA_KEY_SAFE_WATCH_FACES`** = `android.support.wearable.complications.SAFE_WATCH_FACES`
+  (887–888). A provider's own comma-separated allow-list of trusted watch faces — flattened
+  `ComponentName`s or bare package names (876–881). KDoc: *"Only trusted watch faces that will set
+  this complication data source as a default should be included"* (870–871), and *"if a watch face
+  is in the same app package as the complication data source, it does not need to be added to this
+  list"* (873–874). Documented to yield `UNKNOWN` when absent (122–123).
+- **`METADATA_KEY_SAFE_WATCH_FACE_SUPPORTED_TYPES`** =
+  `androidx.wear.watchface.complications.datasource.SAFE_WATCH_FACE_SUPPORTED_TYPES` (818–819).
+  Gated behind the same privileged permission; **overrides** `METADATA_KEY_SUPPORTED_TYPES` for safe
+  watch faces (809–812). KDoc's own example of intended use: *"trusted watch faces could receive
+  `SHORT_TEXT` and untrusted ones `MONOCHROMATIC_IMAGE`"* (814–816).
+
+So there are **two independent gates**, and they compose: the *type list* a watch face may negotiate
+from can differ by trust level, **and** the provider can vary the *content* it puts in whichever type
+is negotiated, keyed off `request.isForSafeWatchFace`.
+
+#### Reading complication logs on device — a trap worth knowing
+
+**Absence of `onComplicationRequest` / `watchFaceSlotId=N` log lines does NOT mean no provider is
+bound to slot N.** Providers emit only when they have a reason to send an update, and
+`UPDATE_PERIOD_SECONDS=0` (common — e.g. every Samsung Health provider checked here) means no
+periodic polling at all. A step-count provider observed while the wearer is stationary produces
+*zero* log lines despite being correctly bound and rendering a live value on screen. A heart-rate
+provider on the same device logs roughly once per second, purely because its value keeps changing.
+
+So log silence is evidence about **update activity**, never about **binding**. To establish what is
+actually bound to a slot, either create real activity in the underlying data source and re-capture,
+or read the binding from a source that enumerates configuration rather than events. This exact
+mistake was made during this investigation: a correct "absence of logs isn't proof" caveat was noted
+and then, a few steps later, restated as a settled "no provider bound" conclusion — which was wrong.
+
+#### Device-observed on Samsung Wear OS 5 (SM-R890, 2026-08-07)
+
+Recorded because it demonstrates the mechanism in the wild and documents one platform's deviation
+from the androidx contract. Two watch faces, same provider
+(`com.samsung.android.wear.shealth/...HeartrateComplicationProviderService`), both negotiating
+`SHORT_TEXT`, provider's own log line:
+
+```
+[onComplicationRequest]48, type:SHORT_TEXT, safe:2     <- sideloaded watch face  -> static label, no live value
+[onComplicationRequest]57, type:SHORT_TEXT, safe:1     <- Play-Store watch face  -> live value
+```
+
+`safe:2` = `UNSAFE`, `safe:1` = `SAFE`. Identical type, different `isForSafeWatchFace`, different
+content — confirming the "may choose to serve different results" clause is exercised in practice for
+health data.
+
+That provider's manifest (pulled from the device, `aapt2 dump xmltree`) declares:
+
+- `SUPPORTED_TYPES` = `ICON,SMALL_IMAGE,SHORT_TEXT`
+- `SAFE_WATCH_FACE_SUPPORTED_TYPES` = `ICON,SHORT_TEXT,LONG_TEXT`
+- `uses-permission com.google.wear.permission.GET_IS_FOR_SAFE_WATCH_FACE` (manifest line 126)
+- **no** `SAFE_WATCH_FACES` key anywhere in the manifest (verified by case-insensitive search of the
+  full dump)
+
+> ⚠ **Platform deviation from the androidx contract.** The androidx KDoc states
+> `isForSafeWatchFace` is `UNKNOWN` when `METADATA_KEY_SAFE_WATCH_FACES` is undefined (122–123). This
+> provider defines no such list, yet the system supplies `SAFE`/`UNSAFE` (1/2), never `UNKNOWN`. So
+> on this platform the SAFE/UNSAFE decision is made by the **system** (Samsung's WearServices) by its
+> own criteria, not from the provider's manifest allow-list. The deciding criteria are **not
+> established** — see below for what was ruled in and out.
+
+**Ruled OUT as the deciding factor — the consuming app's own permissions.** Complication data flows
+**provider → system → watch face**, so the consumer never needs the source's data permission; its
+permission set is structurally irrelevant to what a provider serves it. Confirmed on device, and the
+observation inverts the naive expectation: the app receiving *live* health data holds **no** health or
+body-sensor permissions at all, while the app receiving the static placeholder holds `BODY_SENSORS`
+and `android.permission.health.READ_HEART_RATE`, both granted.
+
+⚠ Do not read that as "holding health permissions is somehow counter-productive," and do not treat
+those grants as complication-related at all: in the case measured, the sideloaded app holds them for
+an **unrelated feature of its own** — that app independently samples heart rate and step count to
+forward to a paired phone, which is why it requests `BODY_SENSORS`/`ACTIVITY_RECOGNITION` at all.
+Those permissions were never a candidate mechanism for complication content; they are noise in this
+comparison, recorded only so a future reader doesn't re-investigate them.
+
+**Correlates, but not proven causal — install provenance.** `installerPackageName` is `null` for the
+sideloaded app (adb install, no `SYSTEM` flag) versus `com.android.vending` for the Play-Store app.
+Consistent with a system-side trust heuristic, but correlation on a sample of two; the actual rule
+inside WearServices has not been read.
+
+**Ruled OUT as the deciding factor — request cadence / starvation.** Measured with a cleared log
+buffer while the sideloaded watch face was active: its complication was re-requested at roughly
+**one request per second**, sustained (WearServices' `scheduleImmediateUpdateForAllConfigsWithProvider`
+→ `requestUpdateFromProvider` → provider `onComplicationRequest` loop). The `UNSAFE` watch face is
+therefore being polled *more* frequently than any freshness argument would require, and still receives
+static content on every single one of those requests. Under-requesting is not the mechanism.
+
+**Ruled OUT as the deciding factor — a watch-face-side request/builder flag.**
+`ComplicationRequest`'s complete field set is `complicationInstanceId`, `complicationType`,
+`immediateResponseRequired`, `isForSafeWatchFace` (constructor, 75–103). Of these only
+`isForSafeWatchFace` differed; `complicationType` was identical, `complicationInstanceId` is just the
+per-(watch face, slot) key, and `immediateResponseRequired` governs response *latency* (<100ms vs 20s
+deadline, 352–364), not payload content. Nothing a watch face passes to
+`ComplicationSlot.Builder` — `supportedTypes`, `defaultDataSourcePolicy`, bounds — is transmitted to
+the provider at all, so no builder-side option can influence this.
+
+**Net conclusion:** the trust classification is made system-side from the *watch face's package
+identity*, and is not reachable or influenceable from watch-face application code. For a sideloaded
+watch face, a first-party health provider serving reduced/static content is expected behaviour, not a
+defect in the watch face.
+
+#### Can a watch face obtain SAFE status? Documented answer: only the provider can grant it
+
+Searched for any mechanism by which a *watch face* could be classified safe/trusted. Findings:
+
+- **The only documented mechanism is provider-side.** `METADATA_KEY_SAFE_WATCH_FACES` is a list in
+  the **data source's own manifest** naming watch face components or packages it trusts
+  (`ComplicationDataSourceService.kt:876-888`). Trust is granted *by the provider, to named watch
+  faces*. There is no watch-face-side manifest key, permission, or API to declare, request, or
+  negotiate it — the watch face is a passive subject of someone else's list.
+- **The value is computed entirely off-device-app.** androidx merely reads an int the system passes
+  over AIDL: `bundle.getInt(IComplicationProvider.BUNDLE_KEY_IS_SAFE_FOR_WATCHFACE, UNKNOWN)`
+  (484–488, and again 682–686). Nothing in the watch face's process participates in deciding it.
+- **No signing, certification, Play-distribution or partner program is documented as conferring it.**
+  Official docs for complications and for exposing complication data do not mention safe watch faces
+  at all; the concept surfaces only in the androidx `wear-watchface` release notes and API reference,
+  framed exclusively as an OEM/provider-side capability.
+- **Same-package watch faces are automatically trusted:** *"if a watch face is in the same app
+  package as the complication data source, it does not need to be added to this list"* (873–874).
+
+**Practical consequences.** (a) For a *third-party* provider, a watch face gains SAFE status only if
+that provider's developer adds it to their manifest and ships an update — not achievable unilaterally
+by any app-side change. (b) For an app's **own** complication data sources, the same-package rule
+means its own watch faces are automatically trusted, so this gate never applies to first-party
+complications.
+
+⚠ Note the observed platform behaviour still isn't explained by the documented mechanism: the
+provider measured here declares **no** `SAFE_WATCH_FACES` list, so by the documented contract every
+caller should see `UNKNOWN`, yet the system supplies `SAFE`/`UNSAFE`. The install-provenance
+correlation (`installerPackageName` null vs `com.android.vending`) remains the closest thing to an
+observed rule, but it is an **unexplained correlation on a sample of two**, not a documented or
+verified mechanism. The deciding logic lives in the vendor's closed WearServices implementation.
+
+#### The negotiated type is persisted per (watch face, slot) and does NOT re-negotiate
+
+⚠ **Refines an earlier reading in this file.** The steps observation was first noted here as "richer
+types are available to a watch face the system trusts", implying the trust gate governed it. Further
+measurement shows that was wrong for steps — trust is *not* the mechanism there. Both readings are of
+the same device/versions; the earlier sentence is superseded.
+
+Measured on the same device, same Samsung Health suite, steps provider
+(`...complications.steps.StepsComplicationProviderService`):
+
+| Watch face | Bound type | Content served |
+|---|---|---|
+| Play-Store (`SAFE`) | `type=5` → `RANGED_VALUE` | live value + goal → ring rendering |
+| sideloaded (`UNSAFE`) | `type=3` → `SHORT_TEXT` | **live, updating value + goal** → plain text |
+
+The sideloaded watch face receives **fully live data** here — the step count was observed changing
+across successive requests during real walking, and the provider's own log line carries both current
+value and goal even when answering as `SHORT_TEXT`. **There is no content reduction for this
+provider.** Its manifest confirms why: it declares
+
+```
+SUPPORTED_TYPES                 = ICON,SHORT_TEXT,LONG_TEXT,RANGED_VALUE,SMALL_IMAGE,GOAL_PROGRESS
+SAFE_WATCH_FACE_SUPPORTED_TYPES = ICON,SHORT_TEXT,LONG_TEXT,RANGED_VALUE,SMALL_IMAGE,GOAL_PROGRESS
+```
+
+— **identical lists for both trust levels**, so `isForSafeWatchFace` cannot change what types this
+provider offers. Contrast the heart-rate provider in the same app, whose two lists *differ* and whose
+content *is* trust-reduced. **Trust gating is per-provider, and per-aspect (type list vs payload
+content); do not generalise one provider's behaviour to another, or from type list to content.**
+
+So the type difference must have been decided at binding time. The binding — including its negotiated
+`type=` — is stored by the system per `(watch face component, slot id)` and reported back verbatim in
+every subsequent `ComplicationConfig{...}` log line. Device evidence that it is **not** re-negotiated:
+after the watch face's `supportedTypes` list was reordered to put data-bearing types first, rebuilt
+and reinstalled, the bound type stayed `SHORT_TEXT` across (a) a fresh install, (b) a CWF reload, and
+(c) a full watch-face switch away and back — the confirmed engine-recreation trigger, which does re-run
+`createComplicationSlotsManager()` with the new list.
+
+#### PROVEN: an explicit re-pick is what forces re-negotiation
+
+The prediction above was stated in advance and then tested on device. Both halves held:
+
+**Steps slot, re-picked** — bound type changed `type=3` → **`type=13`**, and the provider switched to
+answering `dataType : GOAL_PROGRESS`. Exactly the first-match result predicted from
+`GOAL_PROGRESS, WEIGHTED_ELEMENTS, RANGED_VALUE, …` ∩ provider's list — **not** `RANGED_VALUE` (which
+would have indicated a different rule) and not the previously stuck `SHORT_TEXT`. Wire type `13`
+corresponds to `GOAL_PROGRESS`, observed by the two appearing together in the same request.
+
+**Heart-rate slot, re-picked** — bound type stayed `type=3` / `SHORT_TEXT` and the payload stayed
+static, `safe:2`. This is the correct falsification control: that provider's manifest offers no
+data-bearing type at all, so a re-pick *should* change nothing, and it didn't.
+
+Together these establish: the negotiated type is fixed at pick time, persists indefinitely across
+reinstall / CWF reload / engine recreation, and is re-derived **only** by re-picking the data source
+through the chooser. A `supportedTypes` change therefore reaches existing installations only when the
+user re-picks — it is not retroactive.
+
+**Practical takeaway:** changing a watch face's `supportedTypes` has **no effect on already-bound
+slots**. Existing users would keep whatever type was negotiated when they first chose the provider.
+Any change to that list needs a re-pick story, not just a code change.
+
+(Health values are deliberately omitted throughout: they are the device owner's data.)
+
+**Practical consequence for any watch face:** a sideloaded/self-signed watch face may be
+structurally unable to obtain live health-metric content from a first-party health provider, no
+matter what it declares in `supportedTypes` — because the gate is trust-based and applied
+provider-side, not negotiation-based. Verify `isForSafeWatchFace` in the provider's logs before
+concluding a static/placeholder payload is a bug in the watch face.
+
+### Other files in this artifact — not yet read in depth
+
+`ComplicationDataSourceUpdateRequester.kt` — already covered under "Other reusable facts" below
+(refreshes an already-bound provider's data; does not bind). `ComplicationDataTimeline.kt` and
+`WearSdkComplicationsApi.kt` exist in this artifact but have not been examined; noted here so a
+future session knows they're unread rather than assuming this file's silence means "nothing there."
 
 ---
 
@@ -308,9 +632,47 @@ ranged-value colours, `textColor` and `titleColor` all passed through the intern
 (349) — i.e. the library's own low-bit/tinted-ambient transformation. Listed here only so a future
 reader doesn't mistake it for available API.
 
-**Defaults that surprise people** (all confirmed above): the background is opaque black, and a
-1 px solid white border is drawn unless `borderStyle` is set to `NONE`. Neither is inherited from
-the watch face.
+> ### ⚠ The table above lists FIELD INITIALIZERS, which are NOT the effective defaults
+>
+> **`ComplicationDrawable.setContext()` overwrites almost all of them from resources**
+> (`ComplicationDrawable.kt:288-292` → `setStyleToDefaultValues(style, resources)`, defined at
+> 745–778). Since `ComplicationDrawable(context)` calls `setContext`, **any drawable constructed with
+> a context uses the resource values, not the initializers above.** Only a drawable built with the
+> no-arg constructor and never given a context keeps them.
+>
+> Resource values, read from `watchface-complications-rendering-1.2.1.aar` (`res/values/values.xml`):
+>
+> | Property | Field initializer | **Effective default (resource)** |
+> |---|---|---|
+> | `backgroundColor` | `Color.BLACK` (opaque) | **`#00000000` — fully transparent** |
+> | `textColor` | `Color.WHITE` | `#FFFFFFFF` |
+> | `titleColor` | `Color.LTGRAY` | `#80FFFFFF` (50 % white) |
+> | `iconColor` | `Color.WHITE` | `#FFFFFFFF` |
+> | `borderColor` | `Color.WHITE` | **`#80000000` (50 % black)** |
+> | `borderStyle` | `BORDER_STYLE_SOLID` | `1` = `BORDER_STYLE_SOLID` (same) |
+> | `borderWidth` | `1` (px) | `1dp` |
+> | `borderRadius` | `Int.MAX_VALUE` | `65536dp` (same practical effect) |
+> | `borderDashWidth` / `borderDashGap` | `3` / `3` (px) | `1dp` / `1dp` |
+> | `rangedValueRingWidth` | `2` (px) | **`2dp`** — density-scaled |
+> | `rangedValuePrimaryColor` | `Color.WHITE` | `#FFFFFFFF` |
+> | `rangedValueSecondaryColor` | `Color.LTGRAY` | `#80FFFFFF` |
+> | `highlightColor` | `Color.LTGRAY` | `#4DFFFFFF` |
+> | `textSize` / `titleSize` | `Int.MAX_VALUE` | **`14sp` / `14sp`** |
+>
+> Three of these materially change earlier conclusions in this file:
+> **(a) the background default is transparent, not opaque black**, for any context-attached drawable;
+> **(b) `rangedValueRingWidth` is `2dp`, not 2px** — on a 2.125-density watch that is ~4.25px, over
+> twice what the initializer suggests; **(c) `textSize` defaults to a real `14sp`**, so the
+> "`Int.MAX_VALUE` means auto-fit-to-box" reading below applies only to context-less drawables — with
+> a context the cap is 14sp, then shrunk to fit by `TextRenderer`.
+>
+> `highlightDuration` and `noDataText` are set from resources on the same path (294–304), which is why
+> the `highlightDuration = 0` initializer never takes effect in practice.
+
+**Defaults that surprise people:** a 1 px (1dp) solid border is drawn unless `borderStyle` is set to
+`NONE` — it is merely 50 % black rather than white, so it reads as a subtle dark edge. The
+frequently-cited "opaque black background" is only the *initializer*; context-attached drawables
+default to transparent (see the box above). Nothing here is inherited from the watch face.
 
 **`textSize` / `titleSize` are upper bounds, not exact sizes.** `ComplicationRenderer` feeds them
 straight to `Paint.setTextSize` (1342, 1356), but `TextRenderer` then clamps to
@@ -389,6 +751,75 @@ data into the live renderer synchronously.
 
 ---
 
+### A `MonochromaticImage` is ALWAYS flattened to a single colour — there is no "untinted" option
+
+`PaintSet` builds the icon filter unconditionally from `style.iconColor`
+(`ComplicationRenderer.java:1347-1350`):
+
+```java
+mIconColorFilter = antiAlias
+        ? new PorterDuffColorFilter(style.getIconColor(), PorterDuff.Mode.SRC_IN)
+        : new ColorMatrixColorFilter(createSingleColorMatrix(style.getIconColor()));
+```
+
+and `drawIcon` (885–903) always applies it: `icon.setColorFilter(paintSet.mIconColorFilter)`. There is
+no null/pass-through branch. `SRC_IN` keeps only the source alpha and replaces every colour channel,
+so a monochromatic image is reduced to exactly one colour whatever the asset contained.
+
+**Consequence:** *not* setting `iconColor` does not yield an untinted icon — it yields the default
+tint (`#FFFFFFFF` white, per the resource table above). Choosing the colour is the only control
+available; "leave the provider's colours alone" is not achievable for this field.
+
+**Small images are different**, and are the only route to a multi-colour icon: `drawSmallImage`
+(905–939) applies a colour filter only for `IMAGE_STYLE_PHOTO`, and explicitly clears it for
+`IMAGE_STYLE_ICON` — *"Don't apply radius or color filter on icon style images"* (929–932):
+
+```java
+if (mComplicationData.getSmallImageStyle() == ComplicationData.IMAGE_STYLE_ICON) {
+    mRoundedSmallImage.setColorFilter(null);
+    mRoundedSmallImage.setRadius(0);
+}
+```
+
+**Say this without a shape caveat.** An earlier revision of this section scoped the consequence to
+"non-wide" slots. That was wrong — the scoping belonged to the *small image* discussion below, not to
+this one. Re-verified against 1.2.1 source: `draw()` calls `drawIcon` at **line 450**, a single call
+site in the unconditional content block, before any per-type dispatch; `drawIcon` (885–903) branches
+only on empty bounds and placeholder-or-not, and its `setColorFilter` call has **no null branch**;
+all four `PaintSet`s (active, ambient, and the two `LostTapAction` variants) build `mIconColorFilter`
+from `style.iconColor` in the same constructor. Nothing in that chain reads bounds, aspect ratio or
+slot shape, and `mIcon` is only ever `mComplicationData.getIcon()` (1262, and 1153 on the async
+branch) — it never receives the small image. **On any bounds shape and any complication type, a
+`MonochromaticImage` renders in exactly one colour.**
+
+⚠ This interacts with the both-images layout bug documented above, but the escape route is *not* the
+one previously written here. On a **square ranged-value slot that also has short text**, dropping the
+small image forces the monochromatic one — **a single-tint icon, forfeiting the provider's colours**.
+Dropping the monochromatic image instead does nothing: `getSmallImageBounds` still delegates to
+`ShortTextLayoutHelper.getIconBounds`, whose `hasSmallImage()` test short-circuits *before*
+`hasIcon()` is consulted, so it returns empty either way.
+
+But the delegation is gated on `hasShortText() && !isWideRectangle()` — **both** conditions
+(`RangedValueLayoutHelper` 114 and 131). `!hasShortText()` alone avoids it, *including on a square
+slot*, routing to `scaledAroundCenter(outRect, mRangedValueInnerSquare, 1 - 2 × ICON_PADDING_FRACTION)`
+— a genuinely non-empty rect (`mRangedValueInnerSquare` is computed unconditionally at 66–73). All four
+predicates are plain null checks on the wire data (`LayoutHelper` 200–230), so they respond to whatever
+the watch face hands the drawable. Reachable outcomes on a square ranged-value slot:
+
+| payload handed to the drawable | ring | value text | image |
+|---|---|---|---|
+| small image stripped | ✅ | ✅ | mono icon, forced single tint |
+| untouched (both images) | ✅ | ✅ | **none** — the self-cancelling bug |
+| short text (and title) stripped | ✅ | ❌ | small image, **provider's own colours** |
+| *(alternative: slot made wider than 2:1)* | ✅ | ✅ | small image, provider's own colours |
+
+*Device-confirmed (Samsung Wear OS 5, SM-R890):* the Samsung Health steps provider sends
+`smallImage=SmallImage(image=Icon(typ=RESOURCE …), type=ICON, ambientImage=null)` — i.e.
+`IMAGE_STYLE_ICON`, the style `drawSmallImage` renders **without** a colour filter. So the provider's
+image genuinely would appear in its own colours; the reason it does not is purely that its bounds
+resolve empty. The tradeoff for a square slot is therefore **single-tint icon vs. no image at all**,
+never "single tint vs. correct colour".
+
 ## `ComplicationRenderer` (rendering 1.2.1, `androidx/wear/watchface/complications/rendering/ComplicationRenderer.java`) — internal
 
 ### Content is inset from the declared bounds, proportional to `borderRadius`
@@ -430,6 +861,156 @@ Other confirmed details: `ComplicationStyle.textSize`/`titleSize` are applied vi
 `mSecondaryTextPaint.setTextSize(style.getTitleSize())` (1356). `setBounds(Rect)` at 356.
 
 ---
+
+### `GOAL_PROGRESS` renders very differently from `RANGED_VALUE` — including a hardcoded red arc
+
+Both types share the *same* content layout (see the helper table below), but their **ring drawing is
+completely different code**, and `GOAL_PROGRESS`'s has non-configurable visuals. Anyone choosing
+between the two for a progress-style complication should know this before picking.
+
+`ComplicationRenderer.drawRangedValue` branches at line 617: `TYPE_GOAL_PROGRESS` is diverted to
+`drawGoalProgress` (704–770) and returns; every other type uses the normal ranged-value path.
+
+Constants: `OVER_ACHIEVEMENT_FRACTION = 1.1f` (128), `OVER_ACHIEVEMENT_ARC_LENGTH = 36.0f` degrees
+(125), `RANGED_VALUE_START_ANGLE = -90` i.e. 12 o'clock (98), `STROKE_GAP_IN_DEGREES_FOR_SCORE = 15`
+(92), `STROKE_GAP_IN_DEGREES = 4` (89).
+
+What `drawGoalProgress` does that `RANGED_VALUE` does not:
+
+| Behaviour | `GOAL_PROGRESS` (704–770) | `RANGED_VALUE` (622+) |
+|---|---|---|
+| Scale | `targetValue * 1.1` — progress is scaled against **110 % of target**, so the indicator always reads ~9 % lower than `value/target` | `(value − min) / (max − min)` |
+| Track | full-circle arc **always drawn** at fixed length | in-progress + remainder arcs sized to actual progress |
+| Progress mark | a **dot** (`canvas.drawCircle`, 754–769), not a filled arc | filled arc |
+| Final 36° | **`paintSet.mInProgressPaint.setColor(Color.RED)`** (742) — a hardcoded red "over-achievement" arc, drawn unconditionally regardless of progress | none |
+| Gap | always 15° (`STROKE_GAP_IN_DEGREES_FOR_SCORE`) | 4°, or 0° at 0 %/100 % |
+
+**The red arc is not stylable.** `Color.RED` is written directly into the paint and restored
+afterwards (741–750); no `ComplicationStyle` property influences it — not
+`rangedValuePrimaryColor`, not `rangedValueSecondaryColor`. A watch face that wants no red segment
+must avoid `GOAL_PROGRESS`, not restyle it.
+
+**Content layout is identical between the two**, so icon/title differences between a `GOAL_PROGRESS`
+and a `RANGED_VALUE` rendering of the same provider are **payload** differences, not layout ones:
+`TYPE_GOAL_PROGRESS`, `TYPE_RANGED_VALUE` and `TYPE_WEIGHTED_ELEMENTS` all resolve to the same
+helper (1023–1035) — `RangedValueLayoutHelper` when the ring is shown, or
+`IconLayoutHelper`/`ShortTextLayoutHelper` when `isRangedValueProgressHidden` is set. And
+`RangedValueLayoutHelper` does render icon and title when present (`getIconBounds` 109–120,
+`getShortTitleBounds` 202–213, the latter requiring **both** title and short text to be non-null).
+
+*Device-confirmed (SM-R890, 2026-08-08):* full white track, progress dot short of the true fraction,
+and a red arc at the end of the circle — all three matching the source above.
+
+> ⚠ **Superseded reading.** An earlier version of this entry attributed a missing icon/title under
+> `GOAL_PROGRESS` to "the provider sending a leaner payload". That was **wrong** — see the next
+> section, which establishes from a live payload dump that the icon and title are present and are
+> dropped by the *layout helpers*, not by the provider.
+
+### A payload carrying BOTH `monochromaticImage` and `smallImage` renders NEITHER (square slots)
+
+A genuine sharp edge in the layout helpers, worth knowing because the symptom ("provider sends no
+icon") is misleading and the real cause is a self-cancelling delegation inside androidx.
+
+Both helpers gate the icon on the *small image's* presence:
+
+```java
+// ShortTextLayoutHelper.getIconBounds (45-60) and RangedValueLayoutHelper.getIconBounds (109-120)
+if (!hasIcon() || hasSmallImage()) { outRect.setEmpty(); }
+```
+
+So when a payload has a small image, the **monochromatic icon is deliberately suppressed** — the
+small image is meant to render instead. But for a **non-wide** (square/round) slot that also has
+short text, `RangedValueLayoutHelper.getSmallImageBounds` (123–139) resolves the small image's
+position by delegating to *the icon method*:
+
+```java
+} else {
+    mShortTextLayoutHelper.getIconBounds(outRect);          // <- returns EMPTY when hasSmallImage()
+    outRect.offset(mRangedValueInnerSquare.left, mRangedValueInnerSquare.top);
+}
+```
+
+`mShortTextLayoutHelper` holds the same `ComplicationData`, so `hasSmallImage()` is true there too and
+that call returns an empty rect; offsetting an empty rect leaves it empty. **Net result: icon bounds
+empty (because a small image exists) and small image bounds empty (because the icon method
+self-nullifies) — nothing is drawn.** The wide-rectangle branch is unaffected: it uses
+`scaledAroundCenter(...)` directly and renders fine.
+
+**And the title disappears too, for an independent reason — but only via the same delegation.**
+`RangedValueLayoutHelper.getShortTitleBounds` (202–213) has its *own* gate first
+(`!hasShortTitle() || !hasShortText()` → empty, "as title is meaningless without text"), and for a
+**wide** slot it positions the title itself. For a **non-wide** slot it delegates to
+`ShortTextLayoutHelper.getShortTitleBounds` (135–143), which is `setEmpty()` when `hasIcon()` — and
+`hasIcon()` is true (the monochromatic image *is* in the payload) even though that icon may not be
+drawn. So on square slots the title is suppressed by an icon that isn't visible; on wide slots it is
+not.
+
+Be precise about this when quoting it: the `hasIcon()` rule belongs to `ShortTextLayoutHelper` and
+reaches `RANGED_VALUE` **only** through the non-wide delegation — it is not a rule of
+`RangedValueLayoutHelper` itself. *Payload-gap alternatives are ruled out for the case measured
+here:* the live `ComplicationSlot.data` dump showed `title` and `text` both non-null. And a Watch
+Face Format (declarative) watch face showing a title on the same provider says nothing about these
+helpers — WFF does not use `ComplicationDrawable` at all (now proven, not assumed: see the
+`DeclarativeWatchFaceRuntime` section below).
+
+*Device-confirmed:* a Samsung Health steps provider sends `monochromaticImage`, `smallImage`, `title`
+and `text` together (verified by dumping the live `ComplicationSlot.data`, which prints the API-level
+object un-redacted unlike the wire-format logs). On a square slot, `RANGED_VALUE` rendered ring +
+value only — no icon, no title — exactly as the code above predicts. The same payload under
+`SHORT_TEXT` *did* show an image, because that path never enters the `RangedValueLayoutHelper`
+delegation.
+
+**Consequences for a watch face using `ComplicationDrawable`:** with such a payload on a square slot
+you effectively choose between *ring without icon* (`RANGED_VALUE`/`GOAL_PROGRESS`) and *icon without
+ring* (`SHORT_TEXT`, or setting `isRangedValueProgressHidden`). Levers that do exist: making the slot
+wide (aspect > 2:1) takes the unaffected branch, and a watch face that overrides
+`CanvasComplication.loadData` can rewrite the incoming `ComplicationData` before it reaches the
+drawable — e.g. dropping `smallImage` so `hasSmallImage()` becomes false and the monochromatic icon
+renders. Neither is a library fix; both are workarounds for this delegation.
+
+#### Editing a `ComplicationData`: the wire round-trip is lossless, the Builder is not
+
+If a watch face needs to alter incoming complication data before rendering (e.g. to work around the
+bug above), note that the **API-level builders cannot round-trip faithfully**.
+`RangedValueComplicationData.Builder` (Data.kt, builder at 1266 onward) exposes setters only for
+`tapAction`, `validTimeRange`, `monochromaticImage`, `smallImage`, `title`, `text`, `colorRamp` and
+`valueType` — while its `build()` (1403–1428) also passes `dataSource`, `persistencePolicy`,
+`displayPolicy`, `dynamicValueInvalidationFallback`, `extras` and `cachedWireComplicationData`, none
+of which have public setters. Rebuilding through it therefore **silently drops those fields**.
+
+The wire format round-trips completely:
+
+```kotlin
+val wire = apiData.asWireComplicationData()                 // @RestrictTo(LIBRARY_GROUP), Data.kt:180-181
+WireComplicationData.Builder(wire)                          // copy ctor, ComplicationData.kt:1438
+    .setSmallImage(null)                                    // 1690-1692, null => putOrRemoveField removes it
+    .setBurnInProtectionSmallImage(null)                    // 1708
+    .build()
+    .toApiComplicationData()                                // @RestrictTo(LIBRARY_GROUP), Data.kt:2731-2733
+```
+
+`WireComplicationData.Builder(data)` copies `type` and the entire `fields` map, so every field not
+explicitly changed survives. `hasSmallImage()` / `hasIcon()` are plain `fields.containsKey` checks
+(895, 842), so removing a field genuinely flips them. Both conversion functions are
+`@RestrictTo(LIBRARY_GROUP)` — lint-only, so callable with a suppression, same status as
+`CurrentUserStyleRepository.updateUserStyle`.
+
+Wire type constants are plain ints and carry no `@RequiresApi`, unlike the `ComplicationType` enum
+constants: `TYPE_RANGED_VALUE = 5` (2044), `TYPE_GOAL_PROGRESS = 13` (2116),
+`TYPE_WEIGHTED_ELEMENTS = 14` (2129) — handy for type checks on a pre-Tiramisu-capable code path.
+(`TYPE_GOAL_PROGRESS = 13` also matches the `type=13` seen in WearServices logs after negotiating
+that type.)
+
+**Useful diagnostic:** `adb shell dumpsys activity service <pkg>/<WatchFaceService>` prints, per slot,
+`supportedTypes`, `enabled`, `complicationSlotBounds`, the current `UserStyle`, and the full
+`data=` / `timelineComplicationData=` objects with image and text fields visible. Values themselves
+are redacted, but *field presence* — which is what layout decisions turn on — is not. This is far more
+informative than WearServices logcat, where `mFields=REDACTED` hides everything.
+
+**Practical guidance:** for a "progress toward a goal" complication, `RANGED_VALUE` is usually the
+better negotiation target than `GOAL_PROGRESS` despite the name, unless the over-achievement
+semantics and its fixed red arc are actually wanted. Ordering `RANGED_VALUE` ahead of
+`GOAL_PROGRESS` in a slot's `supportedTypes` is what selects it (first-match rule).
 
 ## `LayoutUtils` (rendering 1.2.1, `androidx/wear/watchface/complications/rendering/utils/LayoutUtils.java`) — internal
 
@@ -761,6 +1342,59 @@ current UserStyle … and clears any complication data. Setting the new UserStyl
 effect of enabling or disabling complicationSlots"* — independent confirmation that user style is
 the sanctioned lever for slot enable/disable.
 
+## Watch Face Format / `DeclarativeWatchFaceRuntime` — an androidx *host* with a non-androidx complication renderer
+
+Elsewhere this document warns that a WFF watch face "does not use `ComplicationDrawable` at all".
+That was originally an inference from package names. It is now **proven**, so it can be cited as fact —
+and the proof also pins down what WFF *does* share with us, which is more than the original wording
+implied.
+
+Package `com.samsung.wear.watchface.runtime`, `codePath=/system/priv-app/DeclarativeWatchFaceRuntime`,
+`versionName=4.0.00.16`. It declares `com.google.wear.watchface.runtime.RuntimeControlService` behind
+`com.google.android.wearable.permission.BIND_WATCH_FACE_CONTROL`, and a `WallpaperService` under
+category `com.google.android.wearable.watchface.category.RUNTIME_WATCH_FACE_SERVICE`.
+
+**It *is* an androidx watch face.** `dumpsys activity service com.samsung.wear.watchface.runtime/com.google.wear.watchface.runtime.DeclarativeWatchFaceRuntime0`
+prints androidx's own `ComplicationSlotsManager:` / `ComplicationSlot NN:` / `complicationSlotBounds=ComplicationSlotBounds(…)`
+blocks and a `CanvasRenderer:` section (`canvasType=1`, `RenderParameters`, `watchFaceLayers`). So the
+framework layer — `WatchFaceService`, `ComplicationSlotsManager`, `CanvasRenderer` — is the same library
+this project uses. Framework usage on its own therefore proves **nothing** about the complication
+renderer: supplying a custom `CanvasComplication` is a supported extension point, and this project uses
+it too.
+
+**But it does not render complications through `ComplicationDrawable`** — proof by contradiction from
+live state on both watch faces, same device, same provider:
+
+- `ComplicationSlot.dump` prints `data=${renderer.getData()}` (`ComplicationSlot.kt:1369`) — the
+  **`CanvasComplication`'s own payload**, i.e. what the renderer actually holds, downstream of any
+  `loadData` rewriting. (Confirmed by this project's own dump: the slot whose small image we strip
+  prints `smallImage=null`, while an untouched `SHORT_TEXT` slot prints it present.)
+- A WFF face's steps slot was square (`RectF(0.622, 0.400, 0.844, 0.622)` → 1:1), type `RANGED_VALUE`,
+  fed by the same `StepsComplicationProviderService`, and its `data=` retained **both**
+  `monochromaticImage` **and** `smallImage(type=ICON)`, plus `title` and `text`.
+- That exact payload, on that exact shape, is the self-cancelling case proven above: `getIconBounds`
+  empty because `hasSmallImage()`, `getSmallImageBounds` empty because it delegates to the same test.
+  `ComplicationDrawable` would draw **no image at all**.
+- The face visibly draws an icon.
+
+Hence its complication drawing is done by its own renderer (the dump's trailing
+`########### DWF renderer 4.0.16 (40016) ###########` block), not by `ComplicationRenderer`. The same
+block reports the loaded document's metadata: `com.google.wear.watchface.format.publisher` (e.g.
+`WatchFaceStudio-1.9.5`), `com.google.wear.watchface.format.version`, declared vs. max supported format
+version, `clipShape`, `resolution` and `clock type`.
+
+*Residual unknown, stated rather than glossed:* which field a WFF face's coloured icon comes from — the
+provider's untinted `IMAGE_STYLE_ICON` small image or an asset bundled in the watch face document — is
+not determinable from the dump. It does not affect the conclusion, since `ComplicationDrawable` would
+render neither provider image here.
+
+**How to use this comparison correctly.** A WFF face is a valid source of evidence about *providers*
+(what a given data source sends, which types it serves, whether content is trust-gated) because that
+half is the same system service on both sides. It is **not** evidence about layout, sizing, tinting,
+title suppression or image selection — those are its renderer's decisions, and its renderer is not the
+one in `watchface-complications-rendering`. Do not use "the WFF face shows X, so androidx can show X"
+as an argument; that inference has already been made and retracted more than once.
+
 ## Other reusable facts
 
 - `ComplicationData.tapAction: PendingIntent?` is public — `watchface-complications-data`
@@ -770,9 +1404,13 @@ the sanctioned lever for slot enable/disable.
 - `ComplicationHelperActivity.createComplicationDataSourceChooserHelperIntent` — its Javadoc states
   that from Android R onwards *"this API can only be called during an editing session"*. An
   app-initiated launch with no system-side editing session is cancelled by Wear Services.
-  ⚠ **Reference unverified.** The quote is verbatim from a source read, but the class is **not** in
-  `watchface-complications-data-source` 1.3.0 nor in `androidx.wear:wear` 1.3.0/1.4.0 — it is the
-  legacy `android.support.wearable.complications` class, whose sources are not in this project's
+  ⚠ **Reference unverified — now confirmed absent from the artifact that would be the obvious
+  place for it.** The quote is verbatim from a source read, but the class is **confirmed absent**
+  from `watchface-complications-data-source` 1.3.0 — that artifact's sources jar contains exactly
+  four files (`ComplicationDataSourceService.kt`, `ComplicationDataSourceUpdateRequester.kt`,
+  `ComplicationDataTimeline.kt`, `WearSdkComplicationsApi.kt`, verified by listing the jar), none of
+  them this class — and it is likewise not in `androidx.wear:wear` 1.3.0/1.4.0. It is the legacy
+  `android.support.wearable.complications` class, whose sources are not in this project's
   Gradle cache. Re-establish the `file:line` when a copy is available before relying on it.
 - `WatchFaceService` public surface is small and contains **no way to force engine recreation**:
   `getXmlWatchFaceResourceId` (449), `getUiThreadHandler` (646), `getBackgroundThreadHandler`

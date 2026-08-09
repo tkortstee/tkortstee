@@ -57,6 +57,21 @@ Core feature (this session):
   one-off keys per bug. Worth doing now since the live-refresh mechanism will need to
   re-apply this full parameter set on every tick anyway — better to know the complete set
   once than to revisit the refresh code each time a new parameter is added.
+    - **Ring width is already committed as a specific sub-item of this audit.** It needs a new
+      CWF json key (working name `RINGWIDTH`) for `ComplicationStyle.rangedValueRingWidth`,
+      whose fallback when the key is absent must be a **documented ratio of the slot's declared
+      width** — *not* `2dp` and *not* a bare pixel constant. `CustomWatchface.complicationRingWidth()`
+      currently implements that fallback with a provisional `PROVISIONAL_RING_WIDTH_RATIO = 12`
+      (ring ≈ 1/6 of radius, eyeballed against an OEM watch face); the audit replaces the
+      placeholder with a reviewed value and makes the key authoritative when present.
+    - **Decision already taken, do not re-litigate:** using the library's own `2dp` default was
+      considered and **rejected**. `dp` is a complete device-specific conversion from Android's
+      physical-size resolution-independence system, whereas `zoomFactor` implements this format's
+      own system (proportion of the declared 400×400 space) — combining them double-applies two
+      unrelated scaling schemes, and using `2dp` unscaled would make ring width the single CWF
+      dimension that does not scale with its slot. The library provides no size-relative default at
+      all (`ComplicationRenderer` uses the value directly as a stroke width), so a proportional
+      value computed by us is the only approach consistent with every other CWF dimension.
 
 Visual/UX polish (from screenshot comparison against an OEM watch face):
 
