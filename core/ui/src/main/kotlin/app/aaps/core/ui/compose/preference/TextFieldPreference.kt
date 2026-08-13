@@ -17,6 +17,8 @@
 
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -122,9 +123,9 @@ fun <T> TextFieldPreference(
             title = title,
             buttons = {
                 TextButton(onClick = { openDialog = false }) {
-                    Text(text = stringResource(android.R.string.cancel))
+                    Text(text = stringResource(UiStrings.cancel))
                 }
-                TextButton(onClick = onOk) { Text(text = stringResource(android.R.string.ok)) }
+                TextButton(onClick = onOk) { Text(text = stringResource(UiStrings.ok)) }
             },
         ) {
             val focusRequester = remember { FocusRequester() }

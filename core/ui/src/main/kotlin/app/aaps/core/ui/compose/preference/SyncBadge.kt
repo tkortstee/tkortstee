@@ -1,5 +1,6 @@
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.InlineTextContent
@@ -13,7 +14,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
@@ -22,8 +22,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import app.aaps.core.keys.interfaces.NonPreferenceKey
 import app.aaps.core.keys.interfaces.SyncDirection
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.R
 import app.aaps.core.ui.compose.LocalConfig
+import app.aaps.core.ui.compose.stringResource
 
 /**
  * Small badge marking something that two-way syncs with the master ("main phone").
@@ -40,7 +42,7 @@ fun SyncBadge(visible: Boolean, modifier: Modifier = Modifier) {
     // NOT a tappable refresh/sync control.
     Icon(
         imageVector = Icons.Default.PhonelinkRing,
-        contentDescription = stringResource(R.string.pref_syncs_with_main_phone),
+        contentDescription = stringResource(UiStrings.pref_syncs_with_main_phone),
         modifier = modifier.size(14.dp),
         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
     )
@@ -82,7 +84,7 @@ fun TextWithSyncBadge(
         ) {
             Icon(
                 imageVector = Icons.Default.PhonelinkRing,
-                contentDescription = stringResource(R.string.pref_syncs_with_main_phone),
+                contentDescription = stringResource(UiStrings.pref_syncs_with_main_phone),
                 modifier = Modifier.fillMaxSize(),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
             )
@@ -97,5 +99,5 @@ fun TextWithSyncBadge(
  * on a client for Bidirectional keys.
  */
 @Composable
-fun PreferenceTitleWithSyncBadge(titleResId: Int, key: NonPreferenceKey?) =
-    TextWithSyncBadge(stringResource(titleResId), key)
+fun PreferenceTitleWithSyncBadge(title: TextRef, key: NonPreferenceKey?) =
+    TextWithSyncBadge(stringResource(title), key)

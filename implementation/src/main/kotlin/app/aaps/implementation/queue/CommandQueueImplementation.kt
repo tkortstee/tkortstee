@@ -1,6 +1,10 @@
 package app.aaps.implementation.queue
 
-import android.text.Spanned
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import app.aaps.annotations.OpenForTesting
 import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.EPS
@@ -14,6 +18,7 @@ import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.di.ApplicationScope
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.notifications.AlarmSound
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.plugin.ActivePlugin
@@ -44,7 +49,6 @@ import app.aaps.core.objects.constraints.ConstraintObject
 import app.aaps.core.objects.extensions.getCustomizedName
 import app.aaps.core.objects.profile.ProfileSealed
 import app.aaps.core.objects.runningMode.PumpCommandGate
-import app.aaps.core.utils.HtmlHelper
 import app.aaps.implementation.R
 import app.aaps.implementation.queue.commands.CommandBolus
 import app.aaps.implementation.queue.commands.CommandCancelExtendedBolus
@@ -189,7 +193,7 @@ class CommandQueueImplementation @Inject constructor(
      * [PumpEnactResult]; none post profile-set notifications themselves). `internal` so it can be unit-tested.
      *
      *  - failure (timeout `result == null`, or `!success`): post the persistent [NotificationId.FAILED_UPDATE_PROFILE]
-     *    "wrong basal until fixed" card, rung via [app.aaps.core.ui.R.raw.boluserror]; the driver's `comment` supplies
+     *    "wrong basal until fixed" card, rung via [AlarmSound.BOLUS_ERROR]; the driver's `comment` supplies
      *    the reason (a timeout has none). Deliberately NOT a full-screen `runAlarm` — a wrong base profile is serious
      *    but persistent, so a dismissible alarm-notification is the right weight (a failed TBR is even quieter,
      *    surfaced only in the loop status).
@@ -208,7 +212,7 @@ class CommandQueueImplementation @Inject constructor(
             notificationManager.post(
                 NotificationId.FAILED_UPDATE_PROFILE,
                 result?.comment?.takeIf { it.isNotBlank() } ?: rh.gs(app.aaps.core.ui.R.string.failed_update_basal_profile),
-                soundRes = app.aaps.core.ui.R.raw.boluserror
+                sound = AlarmSound.BOLUS_ERROR
             )
             return false
         }
@@ -769,22 +773,25 @@ class CommandQueueImplementation @Inject constructor(
         }
     }
 
-    override fun spannedStatus(): Spanned {
-        var s = ""
-        var line = 0
+    /**
+     * The running command in bold, then one queued command per line.
+     *
+     * This used to build an HTML string and hand it to `Html.fromHtml`, but the only caller flattened
+     * the result with `toString()` - which keeps the line breaks and silently drops the bold, because
+     * a String cannot carry spans. Building the styling directly means the emphasis on the command
+     * actually executing now survives all the way to the screen.
+     */
+    override fun statusAsAnnotated(): AnnotatedString = buildAnnotatedString {
         val perf = performing
         if (perf != null) {
-            s += "<b>" + perf.status() + "</b>"
-            line++
+            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(perf.status()) }
         }
         synchronized(queue) {
-            for (i in queue.indices) {
-                if (line != 0) s += "<br>"
-                s += queue[i].status()
-                line++
+            for (command in queue) {
+                if (length != 0) append('\n')
+                append(command.status())
             }
         }
-        return HtmlHelper.fromHtml(s)
     }
 
     override suspend fun isThisProfileSet(requestedProfile: EffectiveProfile): Boolean {

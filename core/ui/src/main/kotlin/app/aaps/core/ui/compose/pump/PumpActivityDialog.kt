@@ -1,5 +1,8 @@
 package app.aaps.core.ui.compose.pump
 
+import androidx.compose.ui.text.AnnotatedString
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -24,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -45,7 +47,7 @@ import app.aaps.core.ui.compose.AapsSpacing
 fun PumpActivityDialog(
     bolusState: BolusProgressState?,
     pumpStatus: String,
-    queueStatus: String?,
+    queueStatus: AnnotatedString?,
     isModal: Boolean,
     onStop: () -> Unit,
     onDismiss: () -> Unit
@@ -100,7 +102,7 @@ fun PumpActivityDialog(
 internal fun PumpActivityCard(
     bolusState: BolusProgressState?,
     pumpStatus: String,
-    queueStatus: String?,
+    queueStatus: AnnotatedString?,
     onStop: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -163,7 +165,7 @@ private fun BolusProgressSection(
 ) {
     // Title
     Text(
-        text = stringResource(R.string.goingtodeliver, state.insulin),
+        text = stringResource(UiStrings.goingtodeliver, state.insulin),
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.Bold,
         textAlign = TextAlign.Center,
@@ -174,9 +176,10 @@ private fun BolusProgressSection(
 
     // Status text — hidden when stalled: a present-tense "Delivering …" line would contradict the
     // "connection lost / status unknown" message and read as if delivery were still being tracked.
-    if (state.status.isNotEmpty() && !state.stalled) {
+    val statusText = stringResource(state.status)
+    if (statusText.isNotEmpty() && !state.stalled) {
         Text(
-            text = state.status,
+            text = statusText,
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth()
@@ -214,7 +217,7 @@ private fun BolusProgressSection(
         // only hides this dialog — it does NOT stop the pump.
         state.stalled -> {
             Text(
-                text = stringResource(R.string.clientcontrol_bolus_progress_stalled_title),
+                text = stringResource(UiStrings.clientcontrol_bolus_progress_stalled_title),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.error,
@@ -223,7 +226,7 @@ private fun BolusProgressSection(
             )
             Spacer(modifier = Modifier.height(AapsSpacing.medium))
             Text(
-                text = stringResource(R.string.clientcontrol_bolus_progress_stalled_body),
+                text = stringResource(UiStrings.clientcontrol_bolus_progress_stalled_body),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -237,7 +240,7 @@ private fun BolusProgressSection(
                 // Neutral/tonal — Dismiss only hides this local view; it is NOT destructive like Stop,
                 // so it must not borrow Stop's error-red affordance.
                 FilledTonalButton(onClick = onDismiss) {
-                    Text(text = stringResource(R.string.dismiss))
+                    Text(text = stringResource(UiStrings.dismiss))
                 }
             }
         }
@@ -257,8 +260,8 @@ private fun BolusProgressSection(
                     )
                 ) {
                     Text(
-                        text = if (state.stopPressed) stringResource(R.string.stop_pressed)
-                        else stringResource(R.string.stop)
+                        text = if (state.stopPressed) stringResource(UiStrings.stop_pressed)
+                        else stringResource(UiStrings.stop)
                     )
                 }
             }

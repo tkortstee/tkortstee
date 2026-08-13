@@ -1,6 +1,7 @@
 package app.aaps.core.ui.compose.pump
 
-import android.content.Context
+import androidx.compose.ui.text.AnnotatedString
+import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventPumpStatusChanged
@@ -23,15 +24,15 @@ import kotlinx.coroutines.flow.onEach
 class PumpCommunicationStatus(
     rxBus: RxBus,
     private val commandQueue: CommandQueue,
-    private val context: Context,
+    private val rh: ResourceHelper,
     scope: CoroutineScope
 ) {
 
     private val _statusBanner = MutableStateFlow<StatusBanner?>(null)
     val statusBannerFlow: StateFlow<StatusBanner?> = _statusBanner.asStateFlow()
 
-    private val _queueStatus = MutableStateFlow<String?>(null)
-    val queueStatusFlow: StateFlow<String?> = _queueStatus.asStateFlow()
+    private val _queueStatus = MutableStateFlow<AnnotatedString?>(null)
+    val queueStatusFlow: StateFlow<AnnotatedString?> = _queueStatus.asStateFlow()
 
     /** Emits whenever communication status or queue changes. */
     val refreshTrigger: MutableStateFlow<Long> = MutableStateFlow(0L)
@@ -39,7 +40,7 @@ class PumpCommunicationStatus(
     init {
         rxBus.toFlow(EventPumpStatusChanged::class.java)
             .onEach { event ->
-                val text = event.getStatus(context)
+                val text = rh.gs(event.getStatus())
                 _statusBanner.value = if (text.isEmpty()) null else StatusBanner(text = text, level = StatusLevel.UNSPECIFIED)
                 refreshTrigger.value = System.currentTimeMillis()
             }
@@ -47,7 +48,7 @@ class PumpCommunicationStatus(
 
         rxBus.toFlow(EventQueueChanged::class.java)
             .onEach {
-                _queueStatus.value = commandQueue.spannedStatus().toString().takeIf { it.isNotEmpty() }
+                _queueStatus.value = commandQueue.statusAsAnnotated().takeIf { it.isNotEmpty() }
                 refreshTrigger.value = System.currentTimeMillis()
             }
             .launchIn(scope)
@@ -57,5 +58,5 @@ class PumpCommunicationStatus(
     fun statusBanner(): StatusBanner? = _statusBanner.value
 
     /** Returns the current command queue status text. */
-    fun queueStatus(): String? = _queueStatus.value
+    fun queueStatus(): AnnotatedString? = _queueStatus.value
 }

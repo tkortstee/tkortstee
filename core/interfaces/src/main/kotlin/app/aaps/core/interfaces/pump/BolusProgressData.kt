@@ -1,8 +1,9 @@
 package app.aaps.core.interfaces.pump
 
-import app.aaps.core.interfaces.di.ApplicationScope
+import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.insulin.ConcentrationHelper
-import app.aaps.core.interfaces.resources.ResourceHelper
+import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.keys.interfaces.TextRef.Companion.withArgs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,21 +11,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicLong
-import javax.inject.Inject
-import javax.inject.Singleton
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 
 /**
  * Core-controlled bolus progress state.
  *
  * Lifecycle is managed by the command queue (start/complete/clear),
  * pump drivers only report progress via [updateProgress].
+ *
+ * Deliberately carries no DI annotations. `javax.inject` is a JVM library and does not resolve in
+ * commonMain, so a class meant to be shared cannot be annotated - the Android graph provides it
+ * instead (`ImplementationModule.provideBolusProgressData`, which keeps the singleton scope and
+ * supplies the application-scoped CoroutineScope).
  */
-@Singleton
-class BolusProgressData @Inject constructor(
+@OptIn(ExperimentalAtomicApi::class)
+class BolusProgressData(
     val ch: ConcentrationHelper,
-    val rh: ResourceHelper,
-    @ApplicationScope private val appScope: CoroutineScope,
+    private val appScope: CoroutineScope,
 ) {
 
     private val _state = MutableStateFlow<BolusProgressState?>(null)
@@ -35,7 +40,7 @@ class BolusProgressData @Inject constructor(
     private val generation = AtomicLong(0)
 
     /** Snapshot of the current generation, captured by the client watchdog when it arms (see [markStalled]). */
-    val currentGeneration: Long get() = generation.get()
+    val currentGeneration: Long get() = generation.load()
 
     /**
      * Called by CommandQueue before bolus delivery starts.
@@ -45,14 +50,14 @@ class BolusProgressData @Inject constructor(
      * wipe the progress state of a NEWER bolus that has already started (see [clear]).
      */
     fun start(insulin: Double, isSMB: Boolean, isPriming: Boolean = false): Long {
-        val gen = generation.incrementAndGet()
+        val gen = generation.incrementAndFetch()
         _state.value = BolusProgressState(
             insulin = insulin,
             isSMB = isSMB,
             isPriming = isPriming,
             percent = 0,
-            status = "",
-            wearStatus = "",
+            status = TextRef.Literal(""),
+            wearStatus = TextRef.Literal(""),
             delivered = PumpInsulin(0.0),
             stopPressed = false,
             stopDeliveryEnabled = true
@@ -64,7 +69,7 @@ class BolusProgressData @Inject constructor(
      * Called by pump drivers to report delivery progress.
      * Purely informational — does not control dialog lifecycle.
      */
-    fun updateProgress(percent: Int, status: String, delivered: PumpInsulin = PumpInsulin(0.0)) {
+    fun updateProgress(percent: Int, status: TextRef, delivered: PumpInsulin = PumpInsulin(0.0)) {
         // A fresh frame proves liveness → clear any prior stall flag (lets the client dialog recover).
         _state.update { it?.copy(percent = percent, status = status, wearStatus = status, delivered = delivered, stalled = false) }
     }
@@ -78,10 +83,11 @@ class BolusProgressData @Inject constructor(
             val insulin = state.insulin
             val delivered = if (state.isPriming) PumpInsulin(insulin * percent / 100)
                             else PumpInsulin(insulin / ch.concentration * percent / 100)
-            val status = if (percent < 100) ch.bolusProgressString(delivered, state.isPriming)
-                         else rh.gs(app.aaps.core.interfaces.R.string.bolus_delivered_successfully, insulin)
-            val wearStatus = if (percent < 100) ch.bolusProgressString(delivered, insulin, state.isPriming)
-                             else rh.gs(app.aaps.core.interfaces.R.string.bolus_delivered_successfully, insulin)
+            val done = InterfacesStrings.bolus_delivered_successfully.withArgs(insulin)
+            val status = if (percent < 100) TextRef.Literal(ch.bolusProgressString(delivered, state.isPriming))
+                         else done
+            val wearStatus = if (percent < 100) TextRef.Literal(ch.bolusProgressString(delivered, insulin, state.isPriming))
+                             else done
             _state.update { it?.copy(percent = percent, status = status, wearStatus = wearStatus, delivered = delivered, stalled = false) }
         }
     }
@@ -94,8 +100,8 @@ class BolusProgressData @Inject constructor(
         _state.value?.let { state ->
             val insulin = state.insulin
             val percent = (ch.fromPump(delivered, state.isPriming) / insulin * 100).toInt().coerceAtMost(100)
-            val status = ch.bolusProgressString(delivered, state.isPriming)
-            val wearStatus = ch.bolusProgressString(delivered, insulin, state.isPriming)
+            val status = TextRef.Literal(ch.bolusProgressString(delivered, state.isPriming))
+            val wearStatus = TextRef.Literal(ch.bolusProgressString(delivered, insulin, state.isPriming))
             _state.update { it?.copy(percent = percent, status = status, wearStatus = wearStatus, delivered = delivered, stalled = false) }
         }
     }
@@ -126,7 +132,7 @@ class BolusProgressData @Inject constructor(
      * mirror, whose relayed frames are timestamp-ordered. A per-command MASTER bolus MUST use the generation-scoped
      * [completeAndAutoClear] overload instead (same rationale as [clear] vs [clear]).
      */
-    fun completeAndAutoClear() = completeAndAutoClear(generation.get())
+    fun completeAndAutoClear() = completeAndAutoClear(generation.load())
 
     /**
      * Generation-scoped completion for a single master bolus command (mirror of [clear]). Guards BOTH the immediate
@@ -137,11 +143,11 @@ class BolusProgressData @Inject constructor(
      */
     fun completeAndAutoClear(expectedGeneration: Long) {
         _state.update { current ->
-            if (current != null && generation.get() == expectedGeneration) current.copy(percent = 100, stalled = false) else current
+            if (current != null && generation.load() == expectedGeneration) current.copy(percent = 100, stalled = false) else current
         }
         appScope.launch {
             delay(AUTO_CLEAR_DELAY_MS)
-            if (generation.get() == expectedGeneration) _state.value = null
+            if (generation.load() == expectedGeneration) _state.value = null
         }
     }
 
@@ -176,7 +182,7 @@ class BolusProgressData @Inject constructor(
      * a no-op instead of wiping the state it just installed.
      */
     fun clear(expectedGeneration: Long) {
-        _state.update { current -> if (generation.get() == expectedGeneration) null else current }
+        _state.update { current -> if (generation.load() == expectedGeneration) null else current }
     }
 
     /**
@@ -194,7 +200,7 @@ class BolusProgressData @Inject constructor(
      */
     fun markStalled(expectedGeneration: Long) {
         _state.update {
-            if (it != null && it.percent < 100 && generation.get() == expectedGeneration) it.copy(stalled = true)
+            if (it != null && it.percent < 100 && generation.load() == expectedGeneration) it.copy(stalled = true)
             else it
         }
     }
@@ -209,8 +215,14 @@ data class BolusProgressState(
     val isSMB: Boolean,
     val isPriming: Boolean,
     val percent: Int,
-    val status: String,
-    val wearStatus: String,
+    /**
+     * Kept as an unresolved reference rather than rendered text: the dialog resolves it with Compose,
+     * while the wear and Tizen bridges resolve it with their own ResourceHelper before putting it on
+     * the wire. Those bridges are why this cannot simply be a TextRef all the way to the watch - a
+     * different APK cannot resolve this one's resource ids, so the phone has to render before sending.
+     */
+    val status: TextRef,
+    val wearStatus: TextRef,
     val delivered: PumpInsulin,
     val stopPressed: Boolean,
     val stopDeliveryEnabled: Boolean,

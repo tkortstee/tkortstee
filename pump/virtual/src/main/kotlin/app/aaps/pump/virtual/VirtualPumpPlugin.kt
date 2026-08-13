@@ -1,6 +1,6 @@
 package app.aaps.pump.virtual
 
-import android.os.SystemClock
+import kotlinx.coroutines.delay
 import app.aaps.core.data.plugin.PluginType
 import app.aaps.core.data.pump.defs.ManufacturerType
 import app.aaps.core.data.pump.defs.PumpDescription
@@ -37,6 +37,7 @@ import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.keys.interfaces.withEntries
 import app.aaps.core.ui.compose.icons.IcPluginVirtualPump
 import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
@@ -95,7 +96,7 @@ open class VirtualPumpPlugin @Inject constructor(
         .description(R.string.description_pump_virtual)
         .setDefault()
         .showInList { !config.AAPSCLIENT },
-    ownPreferences = listOf(VirtualBooleanNonPreferenceKey::class.java),
+    ownPreferences = VirtualBooleanNonPreferenceKey.entries,
     aapsLogger, rh, preferences, commandQueue
 ), Pump, VirtualPump {
 
@@ -217,7 +218,7 @@ open class VirtualPumpPlugin @Inject constructor(
         var delivering = 0.0
         var stopped = false
         while (delivering < detailedBolusInfo.insulin) {
-            SystemClock.sleep(200)
+            delay(200)
             delivering = (delivering + 0.1).coerceAtMost(detailedBolusInfo.insulin)
             bolusProgressData.updateProgress(delivered = PumpInsulin(delivering))
             if (bolusProgressData.isStopPressed) {
@@ -227,9 +228,9 @@ open class VirtualPumpPlugin @Inject constructor(
         }
 
         if (!stopped) {
-            SystemClock.sleep(200)
+            delay(200)
             bolusProgressData.updateProgress(100)
-            SystemClock.sleep(1000)
+            delay(1000)
         } else {
             result.comment(rh.gs(app.aaps.core.ui.R.string.stop))
         }
@@ -405,7 +406,7 @@ open class VirtualPumpPlugin @Inject constructor(
                 PumpType.entries
                     .filter { it.description != "USER" }
                     .sortedBy { it.description }
-                    .associate { it.description to it.description }
+                    .associate { it.description to TextRef.Literal(it.description) }
             ),
             BooleanKey.VirtualPumpStatusUpload
         ),

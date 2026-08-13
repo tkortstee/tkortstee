@@ -4,28 +4,32 @@
 
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import app.aaps.core.data.format.NumberFormat
 import app.aaps.core.keys.decimalPlaces
 import app.aaps.core.keys.interfaces.DoublePreferenceKey
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.keys.interfaces.VisibilityContext
-import app.aaps.core.keys.rangeResId
 import app.aaps.core.keys.step
-import app.aaps.core.keys.unitLabelResId
-import app.aaps.core.keys.valueResId
 import app.aaps.core.ui.R
 import app.aaps.core.ui.compose.LocalPreferences
+import app.aaps.core.ui.compose.isDuration
+import app.aaps.core.ui.compose.rangeText
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.compose.stringResourceOrNull
+import app.aaps.core.ui.compose.unitLabel
+import app.aaps.core.ui.compose.valueFormat
 
 /**
  * Composable double preference for use inside card sections.
  *
- * @param titleResId Optional title resource ID. If 0 or not provided, uses doubleKey.titleResId
+ * @param title Optional title override. If null, uses doubleKey.title
  * @param visibilityContext Optional context for evaluating runtime visibility/enabled conditions
  *
  * @see AdaptiveDoublePreferencePreview
@@ -33,15 +37,12 @@ import app.aaps.core.ui.compose.LocalPreferences
 @Composable
 fun AdaptiveDoublePreferenceItem(
     doubleKey: DoublePreferenceKey,
-    titleResId: Int = 0,
+    title: TextRef? = null,
     unit: String = "",
     visibilityContext: VisibilityContext? = null
 ) {
     val preferences = LocalPreferences.current
-    val effectiveTitleResId = if (titleResId != 0) titleResId else doubleKey.titleResId
-
-    // Skip if no title resource is available
-    if (effectiveTitleResId == 0) return
+    val effectiveTitle = title ?: doubleKey.title
 
     val visibility = calculatePreferenceVisibility(
         preferenceKey = doubleKey,
@@ -58,17 +59,16 @@ fun AdaptiveDoublePreferenceItem(
     val unitType = doubleKey.unitType
     val decimalPlaces = unitType.decimalPlaces()
     val step = unitType.step()
-    val valueFormatResId = unitType.valueResId()
+    val valueFormatRef = unitType.valueFormat()
 
     // Get unit label from UnitType (for dialog input suffix)
-    val unitLabelResId = unitType.unitLabelResId()
-    val unitLabel = unitLabelResId?.let { stringResource(it) } ?: unit
+    val unitLabelRef = unitType.unitLabel() ?: unit.takeIf { it.isNotEmpty() }?.let { TextRef.Literal(it) }
+    val unitLabelText = unitLabelRef?.let { stringResource(it) } ?: ""
 
     val valueFormat = NumberFormat.withDecimals(decimalPlaces)
 
     // Get summary if available
-    val summaryResId = doubleKey.summaryResId
-    val summary = if (summaryResId != null && summaryResId != 0) stringResource(summaryResId) else null
+    val summary = stringResourceOrNull(doubleKey.summary)
 
     // Use slider if min/max range is specified (not default extreme values)
     // Note: Double.MIN_VALUE is smallest positive value, not most negative
@@ -81,7 +81,7 @@ fun AdaptiveDoublePreferenceItem(
                 .padding(theme.padding)
         ) {
             TextWithSyncBadge(
-                text = stringResource(effectiveTitleResId),
+                text = stringResource(effectiveTitle),
                 key = doubleKey,
                 style = theme.titleTextStyle,
                 // Mirror Preference's disabled styling (the switch row greys the same way) since this
@@ -105,25 +105,26 @@ fun AdaptiveDoublePreferenceItem(
                 valueRange = doubleKey.min..doubleKey.max,
                 step = step,
                 showValue = true,
-                valueFormatResId = valueFormatResId,
+                valueFormatRef = valueFormatRef,
                 valueFormat = valueFormat,
-                unitLabel = unitLabel,
-                dialogLabel = stringResource(effectiveTitleResId),
+                unitLabel = unitLabelRef,
+                asDuration = unitType.isDuration(),
+                dialogLabel = stringResource(effectiveTitle),
                 dialogSummary = summary,
                 enabled = visibility.enabled
             )
         }
     } else {
         // For unspecified ranges, use text field with range summary
-        val rangeFormatResId = unitType.rangeResId()
-        val summaryText = if (rangeFormatResId != null) {
-            stringResource(rangeFormatResId, value, doubleKey.min, doubleKey.max)
+        val rangeRef = unitType.rangeText(value, doubleKey.min, doubleKey.max)
+        val summaryText = if (rangeRef != null) {
+            stringResource(rangeRef)
         } else {
-            stringResource(R.string.preference_range_summary, valueFormat.format(value), unitLabel, valueFormat.format(doubleKey.min), valueFormat.format(doubleKey.max))
+            stringResource(UiStrings.preference_range_summary, valueFormat.format(value), unitLabelText, valueFormat.format(doubleKey.min), valueFormat.format(doubleKey.max))
         }
         TextFieldPreference(
             state = state,
-            title = { PreferenceTitleWithSyncBadge(effectiveTitleResId, doubleKey) },
+            title = { PreferenceTitleWithSyncBadge(effectiveTitle, doubleKey) },
             textToValue = { text ->
                 text.toDoubleOrNull()?.coerceIn(doubleKey.min, doubleKey.max)
             },

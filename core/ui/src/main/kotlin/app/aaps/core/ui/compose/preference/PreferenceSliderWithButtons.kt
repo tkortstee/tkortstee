@@ -1,5 +1,8 @@
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.UiStrings
+import app.aaps.core.keys.interfaces.TextRef
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -14,7 +17,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.aaps.core.data.format.NumberFormat
@@ -39,11 +41,11 @@ fun PreferenceSliderWithButtons(
     valueRange: ClosedFloatingPointRange<Double>,
     step: Double = 0.1,
     showValue: Boolean = false,
-    valueFormatResId: Int? = null,
+    valueFormatRef: TextRef? = null,
     formatAsInt: Boolean = false,
     valueFormat: NumberFormat = NumberFormat.DECIMAL_1,
-    unitLabel: String = "",
-    unitLabelResId: Int = 0,
+    unitLabel: TextRef? = null,
+    asDuration: Boolean = false,
     dialogLabel: String? = null,
     dialogSummary: String? = null,
     enabled: Boolean = true,
@@ -57,11 +59,11 @@ fun PreferenceSliderWithButtons(
             valueRange = valueRange,
             step = step,
             showValue = showValue,
-            valueFormatResId = valueFormatResId,
+            valueFormatRef = valueFormatRef,
             formatAsInt = formatAsInt,
             valueFormat = valueFormat,
             unitLabel = unitLabel,
-            unitLabelResId = unitLabelResId,
+            asDuration = asDuration,
             dialogLabel = dialogLabel,
             dialogSummary = dialogSummary,
             enabled = enabled,
@@ -72,18 +74,13 @@ fun PreferenceSliderWithButtons(
 
     var showDialog by remember { mutableStateOf(false) }
 
-    val resolvedUnitLabel = when {
-        unitLabelResId != 0    -> stringResource(unitLabelResId)
-        unitLabel.isNotEmpty() -> unitLabel
-        else                   -> ""
-    }
     val displayText = if (showValue) formatSliderDisplayValue(
         value = value,
-        unitLabelResId = unitLabelResId,
-        valueFormatResId = valueFormatResId,
+        unitLabel = unitLabel,
+        valueFormatRef = valueFormatRef,
         formatAsInt = formatAsInt,
         valueFormat = valueFormat,
-        unitLabel = unitLabel
+        asDuration = asDuration
     ) else ""
 
     Row(
@@ -111,8 +108,8 @@ fun PreferenceSliderWithButtons(
             step = step,
             label = dialogLabel,
             summary = dialogSummary,
-            unitLabel = resolvedUnitLabel,
-            unitLabelResId = unitLabelResId,
+            unitLabel = unitLabel,
+            asDuration = asDuration,
             valueFormat = valueFormat,
             onValueConfirm = onValueChange,
             onDismiss = { showDialog = false }

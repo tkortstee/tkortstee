@@ -1,5 +1,6 @@
 package app.aaps.core.ui.compose
 
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,13 +27,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import app.aaps.core.data.format.NumberFormat
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.R
 import kotlin.math.roundToInt
 
@@ -47,14 +48,14 @@ import kotlin.math.roundToInt
  * 0 — 300                               ← range, or error message
  * ```
  *
- * @param labelResId Resource ID for the display label
+ * @param labelRef Display label
  * @param value Current numeric value
  * @param onValueChange Callback invoked when value changes, receives new value as Double
  * @param valueRange The range of values the input can represent
  * @param step Step increment for +/- buttons
- * @param unitLabelResId Resource ID for unit label (e.g., R.string.units_min, R.string.units_percent)
- * @param unitLabel Resolved unit label string (used when unitLabelResId is 0)
- * @param valueFormatResId Resource ID for formatting value with unit (e.g., "%1$.1f U")
+ * @param unitLabel Unit label shown after the value
+ * @param asDuration Render the value as "Xh Ym" instead of a plain number
+ * @param valueFormat Resource ID for formatting value with unit (e.g., "%1$.1f U")
  * @param formatAsInt If true, value is formatted as Int for stringResource (use with %d format strings)
  * @param valueFormat Custom NumberFormat (overrides auto-created from decimalPlaces)
  * @param decimalPlaces Number of decimal places for value display (0 = integer, default). Ignored if valueFormat is set.
@@ -69,15 +70,15 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun NumberInputRow(
-    labelResId: Int,
+    labelRef: TextRef?,
     value: Double,
     onValueChange: (Double) -> Unit,
     valueRange: ClosedFloatingPointRange<Double>,
     step: Double,
     modifier: Modifier = Modifier,
-    unitLabelResId: Int = 0,
-    unitLabel: String = "",
-    valueFormatResId: Int? = null,
+    unitLabel: TextRef? = null,
+    asDuration: Boolean = false,
+    valueFormatRef: TextRef? = null,
     formatAsInt: Boolean = false,
     valueFormat: NumberFormat? = null,
     decimalPlaces: Int = 0,
@@ -89,7 +90,7 @@ fun NumberInputRow(
         NumberFormat.withDecimals(decimalPlaces)
     }
     val focusManager = LocalFocusManager.current
-    val label = if (labelResId != 0) stringResource(labelResId) else ""
+    val label = labelRef?.let { stringResource(it) } ?: ""
     // Track whether the field is focused for editing
     var isFocused by remember { mutableStateOf(false) }
     var textFieldValue by remember {
@@ -111,25 +112,27 @@ fun NumberInputRow(
         }
     }
 
+    val resolvedUnitLabel = unitLabel?.let { stringResource(it) } ?: ""
+
     // Formatted display text for special cases (duration)
     val formattedDisplay = formatSliderDisplayValue(
         value = value,
-        unitLabelResId = unitLabelResId,
-        valueFormatResId = valueFormatResId,
+        unitLabel = unitLabel,
+        valueFormatRef = valueFormatRef,
         formatAsInt = formatAsInt,
         valueFormat = effectiveValueFormat,
-        unitLabel = unitLabel
+        asDuration = asDuration
     )
     // Only show formatted display when it differs meaningfully from the raw number
     val rawDisplay = effectiveValueFormat.format(value)
     val showFormattedDisplay = formattedDisplay != rawDisplay &&
-        formattedDisplay != "$rawDisplay $unitLabel".trim()
+        formattedDisplay != "$rawDisplay $resolvedUnitLabel".trim()
 
     // Range text
     val rangeText = "${effectiveValueFormat.format(valueRange.start)} — ${effectiveValueFormat.format(valueRange.endInclusive)}"
 
     // Pre-resolve error strings for use in non-composable validateAndCommit
-    val errorInvalidNumber = stringResource(R.string.invalid_number)
+    val errorInvalidNumber = stringResource(UiStrings.invalid_number)
 
     fun validateAndCommit(text: String) {
         val cleaned = text.trim().replace(",", ".")
@@ -173,11 +176,6 @@ fun NumberInputRow(
         onValueChange(newValue)
     }
 
-    val resolvedUnitLabel = when {
-        unitLabelResId != 0    -> stringResource(unitLabelResId)
-        unitLabel.isNotEmpty() -> unitLabel
-        else                   -> ""
-    }
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -297,4 +295,41 @@ fun NumberInputRow(
     }
 }
 
-// --- Previews ---
+/**
+ * Convenience for the many call sites that name their own module's `UiStrings.x`.
+ * The [TextRef] form above is the real one; this just wraps the id.
+ */
+@Composable
+fun NumberInputRow(
+    labelResId: Int,
+    value: Double,
+    onValueChange: (Double) -> Unit,
+    valueRange: ClosedFloatingPointRange<Double>,
+    step: Double,
+    modifier: Modifier = Modifier,
+    unitLabel: TextRef? = null,
+    asDuration: Boolean = false,
+    valueFormatRef: TextRef? = null,
+    formatAsInt: Boolean = false,
+    valueFormat: NumberFormat? = null,
+    decimalPlaces: Int = 0,
+    enabled: Boolean = true,
+    compact: Boolean = false,
+    displayValue: String? = null,
+) = NumberInputRow(
+    labelRef = if (labelResId != 0) TextRef.AndroidRes(labelResId) else null,
+    value = value,
+    onValueChange = onValueChange,
+    valueRange = valueRange,
+    step = step,
+    modifier = modifier,
+    unitLabel = unitLabel,
+    asDuration = asDuration,
+    valueFormatRef = valueFormatRef,
+    formatAsInt = formatAsInt,
+    valueFormat = valueFormat,
+    decimalPlaces = decimalPlaces,
+    enabled = enabled,
+    compact = compact,
+    displayValue = displayValue,
+)

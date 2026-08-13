@@ -1,11 +1,13 @@
 package app.aaps.core.ui.compose
 
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import app.aaps.core.data.format.NumberFormat
-import app.aaps.core.keys.R as KeysR
+import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.ui.R
 
 @Preview(showBackground = true)
 @Composable
@@ -31,7 +33,7 @@ internal fun SliderWithButtonsValuePreview() {
             step = 0.1,
             showValue = true,
             valueFormat = NumberFormat.DECIMAL_1,
-            unitLabel = "U"
+            unitLabel = TextRef.Literal("U")
         )
     }
 }
@@ -47,7 +49,7 @@ internal fun SliderWithButtonsIntPreview() {
             step = 5.0,
             showValue = true,
             valueFormat = NumberFormat.INTEGER,
-            unitLabelResId = KeysR.string.units_min
+            unitLabel = UiStrings.units_min
         )
     }
 }

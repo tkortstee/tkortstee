@@ -1,6 +1,5 @@
 package app.aaps.pump.virtual
 
-import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import app.aaps.core.data.model.EB
@@ -50,12 +49,11 @@ class VirtualPumpViewModel(
     private val ch: ConcentrationHelper,
     rxBus: RxBus,
     commandQueue: CommandQueue,
-    context: Context,
     scope: CoroutineScope
 ) {
 
     private val stateBuilder = PumpOverviewStateBuilder(rh)
-    private val communicationStatus = PumpCommunicationStatus(rxBus, commandQueue, context, scope)
+    private val communicationStatus = PumpCommunicationStatus(rxBus, commandQueue, rh, scope)
 
     // VirtualPump has no hardware — it relies on DB to know active TB/EB
     private val dbChanged = merge(

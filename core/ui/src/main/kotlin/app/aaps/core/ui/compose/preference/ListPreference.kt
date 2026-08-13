@@ -17,6 +17,8 @@
 
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.UiStrings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,7 +47,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
@@ -115,7 +116,7 @@ fun <T> ListPreference(
                     title = title,
                     buttons = {
                         TextButton(onClick = { openSelector = false }) {
-                            Text(text = stringResource(android.R.string.cancel))
+                            Text(text = stringResource(UiStrings.cancel))
                         }
                     },
                 ) {

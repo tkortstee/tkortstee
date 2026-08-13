@@ -1,5 +1,7 @@
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.compose.stringResource
+import app.aaps.core.ui.UiStrings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,7 +25,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import app.aaps.core.interfaces.plugin.PluginBase
 import app.aaps.core.keys.interfaces.VisibilityContext
 import app.aaps.core.ui.compose.AapsTopAppBar
@@ -88,7 +89,7 @@ fun PluginPreferencesScreen(
                                     IconButton(onClick = onBackClick) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                            contentDescription = stringResource(app.aaps.core.ui.R.string.back)
+                                            contentDescription = stringResource(UiStrings.back)
                                         )
                                     }
                                 }
@@ -103,7 +104,7 @@ fun PluginPreferencesScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = stringResource(app.aaps.core.ui.R.string.no_compose_preferences),
+                                text = stringResource(UiStrings.no_compose_preferences),
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
@@ -145,7 +146,7 @@ private fun SinglePluginPreferencesRenderer(
                     IconButton(onClick = onBackClick) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(app.aaps.core.ui.R.string.back)
+                            contentDescription = stringResource(UiStrings.back)
                         )
                     }
                 }

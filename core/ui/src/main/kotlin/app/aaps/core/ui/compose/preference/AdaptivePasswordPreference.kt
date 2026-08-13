@@ -4,19 +4,21 @@
 
 package app.aaps.core.ui.compose.preference
 
+import app.aaps.core.ui.UiStrings
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.res.stringResource
 import app.aaps.core.keys.interfaces.IntPreferenceKey
 import app.aaps.core.keys.interfaces.StringPreferenceKey
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.keys.interfaces.VisibilityContext
 import app.aaps.core.ui.R
 import app.aaps.core.ui.compose.LocalPreferences
 import app.aaps.core.ui.compose.dialogs.SetPasswordDialog
+import app.aaps.core.ui.compose.stringResource
 
 /**
  * Composable password/PIN preference that opens a dialog to set the password.
@@ -25,7 +27,7 @@ import app.aaps.core.ui.compose.dialogs.SetPasswordDialog
  * @param preferences The Preferences instance
  * @param stringKey The StringPreferenceKey (should have isPassword=true or isPin=true)
  * @param hashPassword Function to hash the password before storing
- * @param titleResId Optional title resource ID. If 0, uses stringKey.titleResId
+ * @param titleResId Optional title resource ID. If 0, uses stringKey.title
  * @param visibilityKey Optional IntPreferenceKey that controls visibility
  * @param visibilityValue The value that visibilityKey must equal for this preference to be visible
  * @param visibilityContext Optional context for evaluating runtime visibility conditions
@@ -37,16 +39,13 @@ fun AdaptivePasswordPreferenceItem(
     stringKey: StringPreferenceKey,
     hashPassword: (String) -> String,
     onShowMessage: (String) -> Unit,
-    titleResId: Int = 0,
+    title: TextRef? = null,
     visibilityKey: IntPreferenceKey? = null,
     visibilityValue: Int? = null,
     visibilityContext: VisibilityContext? = null
 ) {
     val preferences = LocalPreferences.current
-    val effectiveTitleResId = if (titleResId != 0) titleResId else stringKey.titleResId
-
-    // Skip if no title resource is available
-    if (effectiveTitleResId == 0) return
+    val effectiveTitle = title ?: stringKey.title
 
     // Check conditional visibility based on visibilityKey
     if (visibilityKey != null && visibilityValue != null) {
@@ -71,12 +70,12 @@ fun AdaptivePasswordPreferenceItem(
 
     val summary = when {
         hasValue -> "••••••••"
-        isPin    -> stringResource(R.string.pin_not_set)
-        else     -> stringResource(R.string.password_not_set)
+        isPin    -> stringResource(UiStrings.pin_not_set)
+        else     -> stringResource(UiStrings.password_not_set)
     }
 
     Preference(
-        title = { Text(stringResource(effectiveTitleResId)) },
+        title = { Text(stringResource(effectiveTitle)) },
         summary = { Text(summary) },
         enabled = visibility.enabled,
         onClick = if (visibility.enabled) {
@@ -85,13 +84,13 @@ fun AdaptivePasswordPreferenceItem(
     )
 
     if (showDialog) {
-        val dontMatchMsg = stringResource(if (isPin) R.string.pin_dont_match else R.string.passwords_dont_match)
-        val setMsg = stringResource(if (isPin) R.string.pin_set else R.string.password_set)
-        val clearedMsg = stringResource(if (isPin) R.string.pin_cleared else R.string.password_cleared)
-        val notChangedMsg = stringResource(if (isPin) R.string.pin_not_changed else R.string.password_not_changed)
+        val dontMatchMsg = stringResource(if (isPin) UiStrings.pin_dont_match else UiStrings.passwords_dont_match)
+        val setMsg = stringResource(if (isPin) UiStrings.pin_set else UiStrings.password_set)
+        val clearedMsg = stringResource(if (isPin) UiStrings.pin_cleared else UiStrings.password_cleared)
+        val notChangedMsg = stringResource(if (isPin) UiStrings.pin_not_changed else UiStrings.password_not_changed)
 
         SetPasswordDialog(
-            title = stringResource(effectiveTitleResId),
+            title = stringResource(effectiveTitle),
             pinInput = isPin,
             onConfirm = { password1, password2 ->
                 when {

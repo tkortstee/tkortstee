@@ -1,9 +1,10 @@
 package app.aaps.core.ui.elements
 
-import androidx.annotation.StringRes
-import app.aaps.core.ui.R
-import java.util.Calendar
-import java.util.Date
+import app.aaps.core.keys.interfaces.TextRef
+import app.aaps.core.ui.UiStrings
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 
 open class WeekDay {
 
@@ -14,28 +15,24 @@ open class WeekDay {
             return calendarInts[ordinal]
         }
 
-        @get:StringRes val shortName: Int
+        val shortName: TextRef
             get() = shortNames[ordinal]
 
         companion object {
 
-            private val calendarInts = intArrayOf(
-                Calendar.MONDAY,
-                Calendar.TUESDAY,
-                Calendar.WEDNESDAY,
-                Calendar.THURSDAY,
-                Calendar.FRIDAY,
-                Calendar.SATURDAY,
-                Calendar.SUNDAY
-            )
-            private val shortNames = intArrayOf(
-                R.string.weekday_monday_short,
-                R.string.weekday_tuesday_short,
-                R.string.weekday_wednesday_short,
-                R.string.weekday_thursday_short,
-                R.string.weekday_friday_short,
-                R.string.weekday_saturday_short,
-                R.string.weekday_sunday_short
+            // The numbers java.util.Calendar uses: SUNDAY is 1 and SATURDAY is 7, so Monday is 2.
+            // They are written out rather than taken from Calendar because these values are a
+            // persisted contract - automation triggers store them and `getSelectedDays()` hands
+            // them to other modules - so they must not change, and they must not need the JVM.
+            private val calendarInts = intArrayOf(2, 3, 4, 5, 6, 7, 1)
+            private val shortNames = arrayOf(
+                UiStrings.weekday_monday_short,
+                UiStrings.weekday_tuesday_short,
+                UiStrings.weekday_wednesday_short,
+                UiStrings.weekday_thursday_short,
+                UiStrings.weekday_friday_short,
+                UiStrings.weekday_saturday_short,
+                UiStrings.weekday_sunday_short
             )
 
             fun fromCalendarInt(day: Int): DayOfWeek {
@@ -63,9 +60,18 @@ open class WeekDay {
 
     fun isSet(day: DayOfWeek): Boolean = weekdays[day.ordinal]
 
+    /**
+     * Which weekday a moment falls on, in the device's own time zone - an automation set for Monday
+     * has to mean the user's Monday, not UTC's.
+     *
+     * `kotlinx.datetime.DayOfWeek` runs MONDAY..SUNDAY, the same order as [DayOfWeek] here, so the
+     * ordinal carries across directly and no ISO-number conversion is involved.
+     */
     fun isSet(timestamp: Long): Boolean {
-        val scheduledDayOfWeek = Calendar.getInstance().also { it.time = Date(timestamp) }
-        return isSet(DayOfWeek.fromCalendarInt(scheduledDayOfWeek[Calendar.DAY_OF_WEEK]))
+        val dayOfWeek = Instant.fromEpochMilliseconds(timestamp)
+            .toLocalDateTime(TimeZone.currentSystemDefault())
+            .dayOfWeek
+        return isSet(DayOfWeek.entries[dayOfWeek.ordinal])
     }
 
     fun getSelectedDays(): List<Int> {

@@ -81,6 +81,7 @@ import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.maintenance.FileListProvider
 import app.aaps.core.interfaces.navigation.ElementType
+import app.aaps.core.interfaces.notifications.AlarmSound
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationLevel
 import app.aaps.core.interfaces.notifications.NotificationManager
@@ -248,7 +249,7 @@ class ComposeMainActivity : AppCompatActivity() {
     private val siteRotationManagementViewModel: SiteRotationManagementViewModel by viewModels()
 
     private val pumpCommunicationStatus by lazy {
-        PumpCommunicationStatus(rxBus, commandQueue, this, lifecycleScope)
+        PumpCommunicationStatus(rxBus, commandQueue, rh, lifecycleScope)
     }
     private var navController: NavHostController? = null
     private val _autoShowNotifications = mutableStateOf(false)
@@ -334,7 +335,7 @@ class ComposeMainActivity : AppCompatActivity() {
             LocalProfileUtil provides profileUtil,
             LocalCheckPassword provides cryptoUtil::checkPassword,
             LocalHashPassword provides cryptoUtil::hashPassword,
-            LocalClearExportPasswordStore provides { exportPasswordDataStore.clearPasswordDataStore(this@ComposeMainActivity) },
+            LocalClearExportPasswordStore provides { exportPasswordDataStore.clearPasswordDataStore() },
             LocalVisibilityContext provides visibilityContext
         ) {
             AapsTheme {
@@ -497,11 +498,11 @@ class ComposeMainActivity : AppCompatActivity() {
             protectionCheck = protectionCheck,
             preferences = preferences,
             checkPassword = cryptoUtil::checkPassword,
-            showBiometric = { activity, titleRes, onGranted, onCancelled, onDenied ->
-                BiometricCheck.biometricPrompt(activity, titleRes, rxBus, onGranted, onCancelled, onDenied, passwordCheck)
+            showBiometric = { activity, title, onGranted, onCancelled, onDenied ->
+                BiometricCheck.biometricPrompt(activity, title, rxBus, onGranted, onCancelled, onDenied, passwordCheck)
             },
-            showBiometricSimple = { activity, titleRes, onSuccess, onFallback, onCancel ->
-                BiometricCheck.biometricPromptSimple(activity, titleRes, rxBus, onSuccess, onFallback, onCancel)
+            showBiometricSimple = { activity, title, onSuccess, onFallback, onCancel ->
+                BiometricCheck.biometricPromptSimple(activity, title, rxBus, onSuccess, onFallback, onCancel)
             }
         )
 
@@ -643,7 +644,7 @@ class ComposeMainActivity : AppCompatActivity() {
                     isSimpleMode = state.isSimpleMode,
                     onNavigate = { request -> handleNavigationRequest(request, navController) },
                     onActionsError = { comment, title ->
-                        uiInteraction.runAlarm(comment, title, app.aaps.core.ui.R.raw.boluserror)
+                        uiInteraction.runAlarm(comment, title, AlarmSound.BOLUS_ERROR)
                     },
                 )
 
@@ -799,7 +800,7 @@ class ComposeMainActivity : AppCompatActivity() {
                 visibilityContext = visibilityContext,
                 onNavigationRequest = { request, nc -> handleNavigationRequest(request, nc) },
                 onShowDeliveryError = { comment, titleResId ->
-                    uiInteraction.runAlarm(comment, rh.gs(titleResId), app.aaps.core.ui.R.raw.boluserror)
+                    uiInteraction.runAlarm(comment, rh.gs(titleResId), AlarmSound.BOLUS_ERROR)
                 },
                 withProtection = { protection, action -> withProtection(protection, action) },
                 requestEditModeAuthorization = { onGranted ->
